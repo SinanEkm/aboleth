@@ -1,0 +1,374 @@
+# Handoff: multi-GPU Triton CG, compared against aCG
+
+Read this first if you continue the CG work in `experiments/cg/`. Every result
+so far, with an explanation of each, is in `RESULTS.md`; keep it updated
+when new results come in. Last updated
+2026-11-28.
+
+## The goal
+
+A multi-GPU conjugate gradient written in Triton (with PyTorch for setup and
+`torch.distributed` for communication) that follows aCG's CUDA CG
+(`acg-cuda --solver acg`) kernel for kernel, and is **compared against aCG,
+which is the baseline**. Every result we report is a comparison with aCG on
+the same matrix, the same right-hand side and the same partition. Later the
+communication moves to Aboleth, the compiler this repo is about.
+
+## Where things stand
+
+| Phase | What | Status |
+|---|---|---|
+| 0 | aCG multi-GPU baseline (1, 2, 4 GPUs) | done: fixed-iteration and converged runs, tables below |
+| 1 | `partition.py`: per-rank matrix pieces and halo plans, cached | done, checked against aCG |
+| 2 | `triton-acg-dist` (`cg_dist.py`): multi-GPU Triton CG over NCCL | done: correct against aCG; **does not scale yet** (host overhead, see Phase 2 result) |
+| 3 | comparison and benchmark harness against aCG, with per-phase timings | **next; needs the user's go-ahead** |
+| 4 | optimizations (see below), then Aboleth | not started |
+
+The user approves each phase before it starts. Phases 0, 1 and 2 were
+approved and are finished. Ask before starting Phase 3 or any fix for the
+host overhead.
+
+The user's decisions (2026-11-26):
+
+1. Communication goes over **NCCL via `torch.distributed`** first, matching
+   aCG's `--comm nccl`.
+2. Partitions come from **aCG's `mtxpartition`** (METIS), and the same file
+   goes to aCG (`--partition=FILE`) and to `partition.py`, so both solvers
+   split the matrix identically.
+3. **Aboleth** comes only after the multi-GPU Triton CG is verified correct
+   against aCG.
+
+Nothing is committed. Branch `feature/cg-triton`, with `experiments/cg/` and
+`pyproject.toml` modified or untracked. Commit only when the user asks.
+
+## Machine and environment
+
+- One node: 4 × A100-SXM4-40GB, every pair connected by NVLink (NV4). 256 CPU
+  cores, 503 GB RAM.
+- Python: `.venv/bin/python` in the repo root (torch 2.13 + cu126, NCCL
+  2.29.3, editable Triton in `third_party/triton`). The system `python` has
+  no torch. pytest is not installed; the tests use `unittest`.
+- aCG source: `~/repos/aCG`. Binary: `~/repos/aCG/build-a100/acg-cuda`
+  (MPI, NCCL and METIS; no NVSHMEM; built without the profiling that would
+  split solver time into SpMV, halo and allreduce, so that breakdown prints
+  zeros).
+- Run aCG with this environment:
+
+  ```bash
+  export LD_LIBRARY_PATH=/opt/nvidia/hpc_sdk/Linux_x86_64/25.9/cuda/13.0/targets/x86_64-linux/lib \
+         OMPI_MCA_pml=ob1 OMPI_MCA_osc=pt2pt OMP_NUM_THREADS=16
+  mpirun -np 4 --bind-to none -x LD_LIBRARY_PATH -x OMPI_MCA_pml -x OMPI_MCA_osc -x OMP_NUM_THREADS \
+    ~/repos/aCG/build-a100/acg-cuda --solver acg --comm nccl \
+    --partition=$HOME/matrices/Serena/parts/Serena-parts4.mtx \
+    --max-iterations 10000 --residual-rtol 0 --numfmt %.17g -v \
+    ~/matrices/Serena/Serena.mtx ~/matrices/Serena/Serena-fixed-10000/b.mtx > x.mtx 2> acg.log
+  ```
+
+  Rank 0 writes the global x, in global row order, to stdout. aCG writes x
+  only when it converges, or when every tolerance is 0 (then it runs exactly
+  `--max-iterations`). With a tolerance it did not meet, it exits nonzero and
+  writes nothing.
+- `mtxpartition` is built at `~/repos/aCG/build-mtxpartition/mtxpartition`.
+  Its CMakeLists leaves out `acg/prefixsum.c`, so the stock build fails to
+  link. It was linked by hand with that file added; aCG's sources are
+  unchanged. The one-line upstream fix is to add `../acg/prefixsum.c` to
+  `mtxpartition/CMakeLists.txt`.
+
+## Data
+
+The matrices and outputs live under `~/matrices/`, not in the repo:
+
+| Matrix | Rows | Nonzeros (both triangles) | Read time (`.mtx`) |
+|---|---|---|---|
+| `Serena/Serena.mtx` | 1,391,349 | 64,531,701 | ~16 s |
+| `Queen_4147/Queen_4147.mtx` | 4,147,110 | 329,499,284 | ~78–115 s |
+
+- `<m>/<m>-fixed-10000/b.mtx`: the right-hand side b = A·1 (`%.17g`) used by
+  every run so far. The exact solution is x = 1.
+- `<m>/parts/<m>-parts{2,4}.mtx`: mtxpartition partition vectors. Parts are
+  numbered from 1; aCG and `partition.read_partition` both subtract 1.
+- `<m>/parts/<m>-parts{2,4}/`: `partition.py`'s cache, `rank{r}.npz` plus
+  `meta.json` (Serena about 760 MB, Queen about 3.8 GB). Load these; do not
+  re-read the `.mtx`.
+- `<m>/acg-mgpu/`: aCG multi-GPU runs, `np{N}-nccl[-tol*].log` and
+  `x-np{N}-nccl[-tol*].mtx`.
+- `<m>/<m>-fixed-10000/`, `*-compare-3way*`, and
+  `~/matrices/{fixed-10000-*,compare-*-3way*}.json`: the earlier single-GPU
+  comparisons (aCG against `triton` and `triton-acg`).
+
+## Files in `experiments/cg/`
+
+| File | What it is |
+|---|---|
+| `cg.py` | Single-GPU driver. Arms `triton` (fused, 5 launches per iteration) and `triton-acg` (aCG's kernel sequence one for one). Also SpMV tuning (`tune_spmv`, `tuned_config`) and `run()`. |
+| `kernels.py` | Triton CSR SpMV `spmv_dot_kernel` (optional fused dot product), reduction and fused-arm kernels, `spmv_candidates`. |
+| `acg_kernels.py` | aCG's kernels in Triton: grid-stride `dot` (partials then `kernels.reduce`), `daxpy_alpha`, `daxpy_minus_alpha`, `daypx_beta`. Grid of 2 programs per SM × 1024 threads, which is what aCG's occupancy query gives on an A100 (216 × 1024). |
+| `compare_acg.py` | Single-GPU comparison: runs aCG as a subprocess (`--comm none`) and the Triton arms on the same b, then reports iterations, the residual the solver stopped on, the recomputed true residual, the error against x = 1, time and x differences. |
+| `matrices.py` | `CsrMatrix` (int64 row pointers, int32 columns, float64 values), Poisson generators, MatrixMarket reader. `load(spec, device="cpu")` gives a host CSR. |
+| `partition.py` | **Phase 1.** Splits a matrix by a partition file into per-rank `Part`s, checks them, and caches them. `partition.load(dir, rank, device)` reads one rank. |
+| `cg_dist.py` | **Phase 2.** `triton-acg-dist`: one process per GPU under `torchrun`; `Halo` (pack kernel + grouped `batch_isend_irecv` on a comm stream), `Spmv` (inner, then outer with accumulate), `solve` (aCG's iteration), distributed true residual and error, gather of x. `--acg-x` reports the x difference against aCG. |
+| `test_cg_dist.py` | 1 rank bit for bit against `triton-acg`; 2 and 4 ranks (torchrun subprocesses, slabs and scattered rows) against it to rounding. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_cg_dist`. |
+| `test_partition.py` | `unittest` tests for `partition.py`. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition`. |
+
+Modules import each other by bare name (`import kernels`), so run scripts from
+`experiments/cg` or with it on the path. The pip package `kernels` in `.venv`
+has the same name; the `pyproject.toml` `[tool.basedpyright]` section makes
+editors resolve the local one (see "Other open items").
+
+## How aCG runs CG on several GPUs
+
+The source is `~/repos/aCG/acg/cgcuda.c`, `acgsolvercuda_solvempi`
+(~lines 398–1108). The multi-GPU parts:
+
+- **Processes.** One MPI rank per GPU. Rank 0 reads the matrix, partitions its
+  rows (METIS, or `--partition` file), and sends each rank its piece
+  (`acgsymcsrmatrix_partition`, then scatter).
+- **Local numbering** (`acg/graph.c`, `acggraph_partition`): interior rows
+  (owned, no neighbour owned elsewhere), then border rows (owned, with one),
+  each in increasing global order, then ghosts. Ghosts are grouped by owning
+  rank in increasing rank order, and in increasing global order within a group.
+- **Local matrix** (`acg/symcsrmatrix.c`, `acgsymcsrmatrix_dsymv_init`):
+  `A` is owned × owned, in full (both triangles) CSR. `O` covers rows and
+  columns from `borderrowoffset` onwards and holds border × ghost entries
+  (its ghost rows are empty).
+- **Halo** (`acg/graph.c`, `acggraph_halo`; `acg/halo.c`): to each neighbour
+  in increasing rank order, send the border rows adjacent to it, in global
+  order. They arrive contiguously in that neighbour's ghost range. For
+  `--comm nccl`: a pack kernel, then `ncclGroupStart`, one
+  `ncclRecv`/`ncclSend` per neighbour, `ncclGroupEnd`, all on a separate
+  `commstream`.
+- **One iteration** (`cgcuda.c` ~846–1000):
+  1. On `commstream`: wait for the "p ready" event, pack, start the halo.
+     Meanwhile, on the main stream: `t = A p` (owned block).
+  2. Halo end; record an event on `commstream`; the main stream waits for it;
+     then `t += O p` (border rows, with β = 1).
+  3. `pdott = p·t` over owned entries, then `ncclAllReduce` in place, in
+     device memory, on the main stream.
+  4. `rnrm2sqr_prev = rnrm2sqr` (device-to-device copy).
+  5. `daxpy_minus_alpha`: r −= (rr/pt)·t.
+  6. `rnrm2sqr = r·r` over owned entries, then `ncclAllReduce`.
+  7. Event; `copystream` waits on it, then an async device-to-host copy of
+     rr into pinned memory.
+  8. `daxpy_alpha`: x += (rr_prev/pt)·p.
+  9. `daypx_beta`: p = (rr/rr_prev)·p + r; record "p ready".
+  10. Synchronize `copystream`; on the host, stop if √rr < rtol·‖r0‖.
+
+  Dot products and vector updates cover owned entries only; p is the only
+  vector with ghosts.
+- Other aCG solvers, for Phase 4: `--solver acg-pipelined` (one allreduce per
+  iteration) and `acg-device` (one persistent cooperative kernel using
+  NVSHMEM; not built here, and not reproducible in Triton, which cannot
+  synchronize a whole grid inside a kernel).
+
+## Phase 1 result: `partition.py` matches aCG
+
+`partition.py` reproduces the numbering, the `A` and `O` blocks and the halo
+plan above. Each `Part` holds `interior`, `border`, `ghosts`,
+`global_index` (local row to global row; owned rows first, then ghosts),
+`inner` (owned × owned), `outer` (border rows × columns numbered from the first
+border row; multiply it by `v[interior:]`) and `halo` (`neighbours`,
+`send_counts`, `send_index`, `recv_counts`; ghosts from `neighbours[i]` land
+at `owned + recv_offsets[i]`).
+
+Checks done:
+
+- Every split is verified before saving: send and receive lists pair up, and
+  a simulated distributed SpMV equals the global one (5e-16 on Serena, 1e-17
+  on Queen).
+- **Each rank's halo send count, receive count and number of messages equal
+  aCG's own log** (the `rank N sends/receives … B/it` lines, at 8 bytes per
+  double) for Serena and Queen at 2 and 4 parts: all 12 rank layouts.
+- The unit tests pass. A reordered send list and a corrupted matrix value
+  are both caught by `check`.
+
+## Baseline: aCG numbers to compare against
+
+All runs use b = A·1 from `<m>-fixed-10000/b.mtx`, x0 = 0, `--comm nccl`,
+and the partition files above. The 1-GPU rows are the earlier `--comm none`
+runs. Error is ‖x − 1‖/‖1‖. "x diff" is ‖x − x_aCG,1GPU‖/‖x_aCG,1GPU‖.
+
+**Exactly 10,000 iterations** (`--residual-rtol 0 --max-iterations 10000`):
+
+| Matrix | GPUs | µs/iter | Speedup | Residual ‖r‖/‖b‖ | Error | x diff |
+|---|---|---|---|---|---|---|
+| Serena | 1 | 823.7 | 1.00 | 9.709e-7 | 8.144e-2 | — |
+| Serena | 2 | 478.0 | 1.72 | 1.025e-6 | 8.144e-2 | 9.9e-6 |
+| Serena | 4 | 294.3 | 2.80 | 1.025e-6 | 8.144e-2 | 1.0e-5 |
+| Queen | 1 | 3842 | 1.00 | 5.819e-2 | 0.9408 | — |
+| Queen | 2 | 2020 | 1.90 | 6.219e-2 | 0.9408 | 8.1e-4 |
+| Queen | 4 | 1055 | 3.64 | 6.498e-2 | 0.9408 | 4.7e-4 |
+
+**Converged** (`--max-iterations 100000`; Serena `--residual-rtol 1e-9`,
+Queen `1e-2`):
+
+| Matrix | GPUs | Iterations | µs/iter | Speedup (solve time) | Residual ‖r‖/‖b‖ | Error | x diff |
+|---|---|---|---|---|---|---|---|
+| Serena | 1 | 29,245 | 822.4 | 1.00 | 9.823e-10 | 8.144e-2 | — |
+| Serena | 2 | 29,265 | 478.6 | 1.72 | 9.998e-10 | 8.144e-2 | 6.3e-9 |
+| Serena | 4 | 29,257 | 293.5 | 2.80 | 9.865e-10 | 8.144e-2 | 4.7e-9 |
+| Queen | 1 | 34,971 | 3839 | 1.00 | 9.759e-3 | 0.8132 | — |
+| Queen | 2 | 34,731 | 2015 | 1.92 | 9.516e-3 | 0.8144 | 5.6e-3 |
+| Queen | 4 | 34,860 | 1056 | 3.65 | 9.509e-3 | 0.8138 | 2.5e-3 |
+
+The 1-GPU converged rows come from `Serena-compare-3way/` and
+`Queen_4147-compare-3way-1e-2/`. Splitting the matrix changes aCG's own
+iteration count by up to 0.7% (Queen, 1 vs 2 GPUs), which sets the scale for
+"agrees" below.
+
+Single-GPU reference for the Triton arms (converged, from the earlier
+comparison): Serena aCG 29,245 iterations at 822 µs/iter, `triton-acg`
+29,229 at 833 µs, `triton` 29,259 at 926 µs. Queen aCG 34,971 at 3839 µs,
+`triton-acg` 34,783 at 3893 µs, `triton` 34,848 at 4262 µs.
+
+## How to compare a multi-GPU Triton run with aCG
+
+A comparison only counts if both solvers use the same matrix, the same b
+file, x0 = 0, the same partition file, the same number of GPUs and the same
+stopping rule, checked every iteration on √(r·r) < tol·‖r0‖.
+
+Report, for each solver and GPU count: iterations, the recurrence residual
+the solver stopped on, the true residual ‖b − A x‖/‖b‖ recomputed with one
+global cuSPARSE SpMV, the error against x = 1, time per iteration, speedup
+over that solver's own 1-GPU run, and ‖x_Triton − x_aCG‖/‖x_aCG‖ for the same
+GPU count. Phase 3 adds a split of each iteration into SpMV, halo and
+allreduce, timed with CUDA events in both solvers (aCG's own breakdown is not
+available in this build).
+
+What counts as agreeing (CG's residual is not monotone, so residuals and
+iteration counts need not match exactly):
+
+- **1 rank**: `triton-acg-dist` must give the same residual history as the
+  single-GPU `triton-acg`, bit for bit. With one part there are no border
+  rows or ghosts, so the arithmetic is the same. Any difference is a bug.
+- **2 and 4 ranks, fixed 10,000 iterations**: the residual stays within the
+  per-iteration oscillation band (Serena about 9.3e-7 to 1.85e-6, Queen about
+  5.1e-2 to 8.2e-2 near iteration 10,000). The error against x = 1 matches
+  aCG's to 4 digits. The x difference against aCG on the same GPU count is no
+  larger than aCG's own 1-GPU vs N-GPU difference (about 1e-5 Serena, about
+  1e-3 Queen).
+- **Converged**: both meet the tolerance on the true residual, and iteration
+  counts agree to within about 1% (on one GPU they differed by 0.05–0.5%).
+- Halo bytes per iteration per rank equal aCG's log lines. This is
+  guaranteed by `partition.py`; re-check it if the partitioning changes.
+
+Gathering x: each rank holds `x[:owned]`, whose global rows are
+`part.global_index[:owned]`. Scatter into a global vector on rank 0 (or save
+per-rank `.npy` files and assemble) and compare with aCG's x file.
+
+## Phase 2 result: `triton-acg-dist` (`cg_dist.py`)
+
+Run:
+
+```bash
+cd experiments/cg
+../../.venv/bin/torchrun --standalone --nproc-per-node 4 cg_dist.py \
+  ~/matrices/Serena/parts/Serena-parts4 --b ~/matrices/Serena/Serena-fixed-10000/b.mtx \
+  --tol 1e-9 --maxiter 100000 --acg-x ~/matrices/Serena/acg-mgpu/x-np4-nccl-tol1e-9.mtx \
+  --out ~/matrices/Serena/triton-mgpu/np4-tol1e-9
+```
+
+`--tol 0` runs exactly `--maxiter`. The first argument may also be a matrix
+plus `--partition FILE|slabs`; then every rank reads and splits it. b files
+are cached as `.npy` beside the `.mtx` (done for both matrices and every aCG
+x file). Rank 0 writes `result.json`, `history.npy` (r·r per iteration) and
+`x.npy` (global order). Outputs of the runs below:
+`~/matrices/<m>/triton-mgpu/np{N}-{fixed,tol*}/` and `.log`.
+
+Implementation as planned: `kernels.spmv_dot_kernel` got an `ACCUMULATE`
+constexpr (default off; the other arms are unchanged) and `cg.spmv` an
+`accumulate` argument. Inner and outer SpMV are tuned per rank.
+
+**Correctness (all pass except one criterion that turned out to be wrong):**
+
+- 1 rank, Serena, 10,000 iterations, same SpMV config: residual history and
+  x **bitwise equal** to `triton-acg` (also on two Poisson grids in the tests).
+- Halo bytes per rank per iteration equal aCG's log lines (checked Serena np4,
+  Queen np2 and np4).
+- Fixed 10,000 iterations ("x diff" here is against aCG on the same GPU count):
+
+  | Matrix | GPUs | Residual | Error ‖x−1‖/‖1‖ (aCG) | x diff vs aCG | µs/iter (aCG) |
+  |---|---|---|---|---|---|
+  | Serena | 2 | 1.081e-6 | 8.1444e-2 (8.144e-2) | 3.8e-6 | 730.2 (478.0) |
+  | Serena | 4 | 1.013e-6 | 8.1444e-2 (8.144e-2) | 2.1e-6 | 745.9 (294.3) |
+  | Queen | 2 | 6.506e-2 | 0.94078 (0.9408) | 4.3e-4 | 2151 (2020) |
+  | Queen | 4 | 6.365e-2 | 0.94082 (0.9408) | 6.6e-4 | 1365 (1055) |
+
+- Converged:
+
+  | Matrix | GPUs | Iterations (aCG) | Δ | Residual | Error (aCG) | x diff vs aCG | µs/iter (aCG) |
+  |---|---|---|---|---|---|---|---|
+  | Serena 1e-9 | 2 | 29,229 (29,265) | −0.12% | 9.765e-10 | 8.1439e-2 (8.144e-2) | 8.2e-9 | 717.1 (478.6) |
+  | Serena 1e-9 | 4 | 29,315 (29,257) | +0.20% | 9.657e-10 | 8.1439e-2 (8.144e-2) | 5.5e-10 | 749.6 (293.5) |
+  | Queen 1e-2 | 2 | 34,457 (34,731) | −0.79% | 9.788e-3 | 0.8156 (0.8144) | 5.4e-3 | 2147 (2015) |
+  | Queen 1e-2 | 4 | 33,817 (34,860) | −3.0% | 9.711e-3 | 0.8186 (0.8138) | 2.3e-2 | 1383 (1056) |
+
+  Queen np4 misses the "within about 1%" criterion, and that criterion is
+  wrong for Queen at 1e-2: over the last 4,000 iterations its residual swings
+  between 1.0× and 2.7× the tolerance while the median falls only from about
+  1.65× to 1.5×. The first dip below the tolerance can land anywhere in a
+  window of thousands of iterations, so the stopping iteration (and with it x
+  and the error) is a lottery between rounding orders. For Queen, judge by the
+  fixed-iteration runs, which agree. The 1% criterion stands for Serena.
+
+**Performance: it does not scale yet.** Serena takes ~730–750 µs/iter on 2
+and 4 GPUs (aCG 478 / 294); Queen 2151 / 1365 (aCG 2020 / 1055); 1 rank costs
+852 µs against `triton-acg`'s 832 (the two NCCL allreduces). The cause is host
+time, measured per call on 4 ranks (Serena):
+`batch_isend_irecv` halo start + wait ≈ 220 µs, each `dist.all_reduce` ≈ 60 µs,
+each Triton launch ≈ 20–30 µs (a `dot` is two launches ≈ 32 µs), a 1-element
+copy ≈ 12 µs: about 570 µs of CPU work per iteration. Because the host waits
+for rr every iteration (as aCG does), none of that hides behind GPU work, and
+on 4 GPUs it exceeds the GPU work (inner SpMV ≈ 190 µs on Serena). aCG issues
+the same sequence from C with a few µs per call.
+
+Fix options (not started; ask the user):
+
+- **CUDA graph of one iteration** (Triton kernels, the pack, the grouped
+  P2P and both allreduces captured, with the comm-stream fork/join), replayed
+  once per iteration, followed by the same host test. The GPU work stays
+  exactly aCG's sequence; only the launch path changes. Likely the largest win.
+- Cheaper Python: preallocated launch paths (Triton `kernel[grid]` caching,
+  fewer `copy_`), which helps less.
+- Phase 4 a/b (symmetric-memory allreduce, push halo) also remove the NCCL
+  host cost, but change the communication, so measure them after the graph.
+
+## Phase 4 options (choose after Phase 3 shows where the time goes)
+
+The guess is that the two small allreduces per iteration limit scaling,
+especially on Serena (2.80× on 4 GPUs against 3.64× for Queen).
+
+- a. Scalar allreduce over NVLink through
+  `torch.distributed._symmetric_memory` (available) instead of NCCL.
+- b. Push-style halo: the pack kernel writes into neighbours' ghost slots
+  over NVLink and sets a flag. This is the Triton/NVLink counterpart of
+  aCG's NVSHMEM path.
+- c. Aboleth tier 1 or 2 (`docs/TIERS.md`) for the halo and reductions. Risk:
+  `docs/BUILDING.md` lists Hopper and Blackwell only, and this machine has
+  A100s, so check that first.
+- d. Pipelined CG (one allreduce per iteration), compared against aCG's
+  `--solver acg-pipelined`.
+
+## Gotchas learned so far
+
+- Background wait loops of the form `while pgrep -f …` match their own
+  command line and never exit. Wait on PIDs or use the harness notifications.
+- `compare_acg.py` decides "converged" as: the log has no "not converged"
+  **and** the residual is below `--tol`. With tolerance 0, aCG reports
+  success after `--max-iterations`.
+- aCG's residual and the Triton arms' residual oscillate by up to a factor of
+  2 between iterations on Queen. Never compare a single iteration's residual
+  with a tight threshold.
+- Splitting Queen with `partition.py` needs about 27 GB of host RAM and 2–3
+  minutes. Run it once; use the cache.
+- The fused `triton` arm's SpMV loads `p[row]` before the gather loop on
+  purpose (comment in `kernels.py`). Keep that if you edit the kernel.
+
+## Other open items (not CG; do not start unasked)
+
+- Branch `fix/world-smoke-node-identity` (commit `08d9829`) is pushed to
+  origin. Opening the PR is waiting on `gh auth login`. Its body was drafted
+  in the session scratchpad, which may be gone.
+- Editor setup: the `[tool.basedpyright]` section in `pyproject.toml` lets
+  basedpyright find the Triton source and the local `kernels.py`. Zed's
+  completion dropdown failing over SSH was a stale remote buffer, fixed by
+  fully reconnecting the remote project.
