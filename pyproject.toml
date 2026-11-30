@@ -27,3 +27,17 @@ where = ["python"]
 
 [tool.setuptools.package-data]
 aboleth = ["*.so", "*.bc"]
+
+# Editor analysis (basedpyright/pyright, e.g. in Zed or VS Code). Triton is an
+# editable install loaded through an import hook, which static analysis cannot
+# follow, so its source is listed directly. Each experiment directory imports
+# its own modules by bare name (`import kernels`), so it is its own root: that
+# makes them win over same-named packages in the venv (pip `kernels`).
+[tool.basedpyright]
+venvPath = "."
+venv = ".venv"
+executionEnvironments = [
+    { root = "experiments/cg", extraPaths = ["third_party/triton/python"], reportImplicitRelativeImport = false },
+    { root = "experiments/bench", extraPaths = ["third_party/triton/python"], reportImplicitRelativeImport = false },
+    { root = ".", extraPaths = ["third_party/triton/python"] },
+]
