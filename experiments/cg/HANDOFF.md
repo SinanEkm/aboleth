@@ -38,8 +38,8 @@ The user's decisions (2026-11-26):
 3. **Aboleth** comes only after the multi-GPU Triton CG is verified correct
    against aCG.
 
-Nothing is committed. Branch `feature/cg-triton`, with `experiments/cg/` and
-`pyproject.toml` modified or untracked. Commit only when the user asks.
+Phases 0–2 are committed on branch `feature/cg-triton` (pushed to
+`origin`; no PR yet). Commit and push only when the user asks.
 
 ## Machine and environment
 
