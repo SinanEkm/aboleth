@@ -1,7 +1,10 @@
 """Side-by-side cost of each CG step in two traces (aCG and Triton).
 
     nsys export -t sqlite -o acg.sqlite acg-np4.nsys-rep   # and the same for Triton
-    python compare.py acg.sqlite triton.sqlite
+    python compare.py --acg acg.sqlite --triton triton.sqlite
+
+With one report per rank (several nodes), pass every rank's file:
+--acg acg.*.sqlite --triton triton.*.sqlite.
 
 Both traces need --trace=cuda (the Triton one also NVTX, from cg_dist.py
 --nvtx). Each iteration's GPU operations are matched to the host call that
@@ -13,7 +16,7 @@ time from the end of the previous step's launch to the end of this step's
 launch (calls in between, such as event records and Python, count toward
 the step that follows them); the last step is the wait for r.r.
 """
-import collections, statistics, sys
+import argparse, collections, statistics
 import iters
 
 STEPS = [
@@ -43,10 +46,13 @@ def label(it):
         if any(h in g[1] for h in HELPERS):
             out.append((i, g, None))  # helper: joins the next/previous step
             continue
-        while not any(k in g[1] for k in STEPS[s][1]):
-            s += 1
-        out.append((i, g, STEPS[s][0]))
-        s += 1
+        match = next((j for j in range(s, len(STEPS))
+                      if any(k in g[1] for k in STEPS[j][1])), None)
+        if match is None:  # not a CG step (on one GPU, NCCL's own work)
+            out.append((i, g, "other: " + g[1].split("(")[0][:24]))
+            continue
+        out.append((i, g, STEPS[match][0]))
+        s = match + 1
     # helpers: reduce joins the step before it, vector_scalar_multiply the
     # SpMV after it
     fixed = []
@@ -59,8 +65,11 @@ def label(it):
         fixed.append((i, g, st))
     return fixed
 
-def costs(path):
-    ranks = iters.load(path)
+def costs(paths):
+    """Per-step GPU and host means over every rank in `paths`, the wall and
+    GPU-busy time per iteration, and the ranks."""
+    ranks = {(i, d): R for i, path in enumerate(paths)
+             for d, R in iters.load(path).items()}
     gpu = collections.defaultdict(list)
     host = collections.defaultdict(list)
     wall, busy = [], []
@@ -110,7 +119,11 @@ def nvtx_means(ranks):
     return {k: statistics.fmean(v) for k, v in acc.items()}
 
 if __name__ == "__main__":
-    a = costs(sys.argv[1]); t = costs(sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--acg", nargs="+", required=True)
+    parser.add_argument("--triton", nargs="+", required=True)
+    args = parser.parse_args()
+    a = costs(args.acg); t = costs(args.triton)
     rows = [s for s, _ in STEPS] + ["halo wait", "wait for r.r"]
     nv = nvtx_means(t[4])
     print(f"{'step':18s} | {'GPU aCG':>8s} {'GPU Tri':>8s} | {'host aCG':>8s} {'host Tri':>8s} {'Tri NVTX':>8s}")
