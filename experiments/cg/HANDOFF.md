@@ -81,8 +81,14 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
 | Matrix | Rows | Nonzeros (both triangles) | Read time (`.mtx`) |
 |---|---|---|---|
 | `Serena/Serena.mtx` | 1,391,349 | 64,531,701 | ~16 s |
+| `Bump_2911/Bump_2911.mtx` | 2,911,419 | 127,729,899 | ~30 s |
 | `Queen_4147/Queen_4147.mtx` | 4,147,110 | 329,499,284 | ~78–115 s |
 
+- `Bump_2911/Bump_2911.mtx` is a symbolic link to
+  `/DATA/sekmekcibasi23/sc26-ae-suitesparse-mtx/mtx/Bump_2911.mtx` (identical
+  to SuiteSparse's archive). The SuiteSparse download host (`*.r2.dev`) is
+  blocked from this machine; look under `/DATA/sekmekcibasi23` for other
+  matrices before downloading. Bump's converged runs use tol 1e-2, as Queen's.
 - `<m>/<m>-fixed-10000/b.mtx`: the right-hand side b = A·1 (`%.17g`) used by
   every run so far. The exact solution is x = 1.
 - `<m>/parts/<m>-parts{2,4}.mtx`: mtxpartition partition vectors. Parts are
@@ -182,6 +188,9 @@ Checks done:
   are both caught by `check`.
 
 ## Baseline: aCG numbers to compare against
+
+Bump_2911's baseline (same procedure) is in `RESULTS.md` sections 1 and 3,
+which hold every matrix's numbers with explanations.
 
 All runs use b = A·1 from `<m>-fixed-10000/b.mtx`, x0 = 0, `--comm nccl`,
 and the partition files above. The 1-GPU rows are the earlier `--comm none`
