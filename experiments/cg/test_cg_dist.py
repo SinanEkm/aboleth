@@ -82,12 +82,14 @@ class OneRankTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.device_count() >= 2, "needs 2 GPUs")
 class SeveralRanksTest(unittest.TestCase):
+    program = "cg_dist.py"  # subclasses check other solvers the same way
+
     def run_dist(self, ranks, spec, part_of, tol, maxiter, out):
         parts = out / "parts.mtx"
         write_partition(parts, part_of)
         command = [sys.executable, "-m", "torch.distributed.run",
                    "--standalone", f"--nproc-per-node={ranks}",
-                   str(HERE / "cg_dist.py"), spec, "--partition", str(parts),
+                   str(HERE / self.program), spec, "--partition", str(parts),
                    "--tol", repr(tol), "--maxiter", str(maxiter),
                    "--warmup", "5", "--spmv-inner", str(CONFIG),
                    "--spmv-outer", str(CONFIG), "--out", str(out)]

@@ -1,9 +1,9 @@
-# Results: Triton CG against aCG, on 1, 2 and 4 GPUs
+# Results: Triton CG against aCG, on 1 to 32 GPUs
 
 Every measurement made so far in `experiments/cg/`, with what each one shows.
 aCG's CUDA CG (`acg-cuda --solver acg`) is the baseline throughout. For the
 plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
-2026-12-03 (section 8, the CUDA-graph variant, added).
+2026-12-03 (section 9, the NCCL GIN variant, added).
 
 ## Summary
 
@@ -39,6 +39,15 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
   and 11.4× (Queen) on 32 GPUs, and at every GPU count it is between 2%
   faster and 20% slower than aCG (the eager version was 1.2–5.0× slower on
   several GPUs).
+- **With GPU-initiated communication the Triton CG comes close to aCG**
+  (section 9). `cg_gin.py`'s kernels exchange the halo and reduce the dot
+  products themselves through NCCL's device API (NVLink stores within a
+  node, GIN puts between nodes), so the CPU issues no communication. Its x
+  agrees with aCG's to rounding at every scale. On 2 and 4 A100s it is
+  between 6% faster and 3% slower than aCG; on MareNostrum 5 it is the
+  fastest Triton variant from 4 GPUs on, beats aCG on Serena at 32 GPUs
+  (158 against 169 µs) and is 1–19% slower elsewhere. Half of its 32-GPU
+  iteration is now the two reductions (butterflies of GIN puts).
 
 ## Setup
 
@@ -851,6 +860,206 @@ x> --out <dir>` (outputs `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/`
 and `.log`). On MareNostrum 5: `sbatch ... --export=ALL,GPUS=N,STEPS=triton,PROGRAM=cg_graph.py
 mn5/scaling.sbatch`, which writes `<m>/np<N>/triton-graph/`.
 
+## 9. GPU-initiated communication: the NCCL GIN variant (`cg_gin.py`)
+
+`cg_graph.py` still issues every NCCL operation from the CPU, once per graph
+replay. `cg_gin.py` removes the CPU from communication: its Triton kernels
+exchange the halo and reduce the two dot products themselves, through
+NCCL's device API (`NOTES.md`): NVLink loads and stores (**LSA**) between
+GPUs of one node, and **GIN** puts (the GPU posts to the InfiniBand NIC
+itself; GDAKI on MareNostrum 5) between nodes. There are no
+`torch.distributed` calls inside an iteration, which is replayed as one CUDA
+graph, as in `cg_graph.py`.
+
+**How Triton calls NCCL** (`gin/`). NCCL's device API is C++ header
+templates. `gin/nccl_triton.cu` wraps the parts the solver needs in seven C
+functions (an LSA pointer to a peer's window, a local pointer, an LSA flag
+raise and wait, a GIN put that increments a signal on the peer, a signal
+wait, a flush). `gin/build.sh` compiles them with clang to LLVM bitcode for
+sm_80 and sm_90, which Triton links into a kernel through `extern_libs`
+(`gin/nccl_triton.py` declares them as Triton externs). Triton runs an
+extern call on every thread, so each wrapper acts from thread 0 between
+`__syncthreads()`. `gin/nccl_host.cu` is a small host library for the setup
+(communicator, symmetric windows from `ncclMemAlloc`, the device
+communicator with its GIN signals). Getting the bitcode to link took:
+
+- CUDA 12 headers (the HPC SDK's 12.2): clang includes a texture header
+  that CUDA 13 no longer has;
+- `-std=gnu++17`, since NCCL's headers use `typeof`;
+- a one-line `__stwt` (store write-through), which clang's CUDA headers
+  lack;
+- `-fgpu-flush-denormals-to-zero`: Triton refuses to link a module whose
+  flush-to-zero setting differs from its own.
+
+`gin/test_exchange.py` checks and times an exchange with every peer from a
+Triton kernel: 21.7 µs per round from a CUDA graph on 4 A100s; 34.3 µs on
+2 MareNostrum 5 nodes × 4 GPUs, 12.8 µs on 2 nodes × 1 GPU.
+
+**What the solver does.** The kernels, their order and the streams are
+`cg_graph.py`'s; only the communication changes.
+
+- **Halo.** p lives in a symmetric window. `halo_send_kernel` runs one
+  program per neighbour: for a neighbour on the same node it stores the
+  border values straight into the neighbour's ghost entries and raises a
+  flag there; for one on another node it packs them into the window's send
+  area and sends them with one GIN put that increments the neighbour's
+  signal. `halo_wait_kernel` waits for every neighbour before the outer
+  SpMV.
+- **Reductions** (p·t and r·r). With a power of two of ranks (every run
+  here), a butterfly: in round j each rank sends its running sum to rank
+  XOR 2^j and adds the partner's. Both partners add the same two numbers,
+  so every rank ends with the same bits, after log2(ranks) rounds of one
+  message each. (For other rank counts, every rank sends to every other and
+  sums in rank order.)
+- **Reuse without flushes.** The two reductions of an iteration alternate
+  between two channels (slots, flags, GIN signals, use counter). A rank can
+  overwrite a channel's slots only after every rank has contributed to the
+  other channel, so every reader has finished with them; this makes GIN
+  flushes unnecessary. Flags and signals count uses, through counters in
+  device memory, since a CUDA graph cannot change kernel arguments between
+  replays.
+
+The order of the additions in the reductions differs from NCCL's, so on
+several ranks the results equal `cg_dist.py`'s to rounding, not bit for
+bit.
+
+**A bug found at 16 GPUs, and fixed.** The first butterfly used one GIN
+signal per channel and waited for it to reach the round's count. A
+partner of a later round can send before the partner of an earlier round,
+and its put then satisfied the earlier round's wait, which added a slot not
+yet written. This can only happen once two or more rounds cross nodes
+(from 16 GPUs at 4 per node). Those runs gave wrong answers (x up to 250
+off aCG's on Bump with 32 GPUs) and were discarded. Each round now has its
+own GIN signal (as each already had its own LSA flag), and the check below
+runs at 16 and 32 ranks as well.
+
+### Correctness
+
+- **Tests** (`test_cg_gin.py`, all pass on 4 A100s): on 1 rank, bit for
+  bit `cg_dist.py`'s x and r·r history (eager and graph); on 2 and 4 ranks
+  (slabs and scattered rows), the single-GPU `triton-acg` solver's to
+  rounding, as `test_cg_dist.py` checks `cg_dist.py`.
+- **Across nodes** (`gin/check.sbatch`, 4 ranks per node, a 64³ 3D Poisson
+  matrix, `cg_gin.py` against `cg_dist.py` on the same partition, both to
+  1e-10):
+
+  | Ranks (nodes) | Partition | Iterations | x difference | r·r history, max relative difference |
+  |---|---|---|---|---|
+  | 8 (2) | slabs | 181 / 181 | 4.5e-16 | 2.8e-12 |
+  | 8 (2) | scattered | 181 / 181 | 6.8e-16 | 4.5e-10 |
+  | 16 (4) | slabs | 181 / 181 | 9.6e-16 | 1.4e-11 |
+  | 16 (4) | scattered | 181 / 181 | 7.5e-16 | 4.5e-10 |
+  | 32 (8) | slabs | 181 / 181 | 1.0e-15 | 2.2e-11 |
+  | 32 (8) | scattered | 181 / 181 | 9.6e-16 | 6.4e-11 |
+
+  With scattered rows every rank neighbours every other, so the halo goes
+  over both LSA and GIN; with 16 and 32 ranks, two and three butterfly
+  rounds cross nodes.
+- **Against aCG** (10,000 iterations, relative 2-norm difference of x):
+
+  | Matrix | 1 / 4 / 16 / 32 GPUs (MareNostrum 5) | 2 / 4 GPUs (A100) |
+  |---|---|---|
+  | Serena | 4.5e-6 / 1.5e-6 / 1.1e-5 / 5.8e-6 | 1.9e-6 / 6.6e-7 |
+  | Bump | 2.8e-3 / 1.3e-3 / 3.6e-3 / 2.7e-3 | 1.0e-3 / 7.8e-4 |
+  | Queen | 1.9e-3 / 5.7e-4 / 4.7e-4 / 1.1e-3 | 3.2e-4 / 2.2e-4 |
+
+  The same size as the eager solver's (section 7), which is rounding.
+  The error against the exact solution is unchanged: 0.081444 on Serena,
+  0.8680–0.8683 on Bump, 0.94075–0.94087 on Queen.
+
+### Time per iteration, MareNostrum 5 H100s (10,000 iterations)
+
+| Matrix | GPUs | aCG µs/iter | Triton graph | Triton GIN | GIN / aCG | aCG speedup | GIN speedup |
+|---|---|---|---|---|---|---|---|
+| Serena | 1 | 644.4 | 655.1 | 657.3 | 1.02 | 1.00 | 1.00 |
+| Serena | 4 | 205.2 | 237.6 | 216.5 | 1.06 | 3.14 | 3.04 |
+| Serena | 16 | 166.8 | 185.8 | 177.8 | 1.07 | 3.86 | 3.70 |
+| Serena | 32 | 169.1 | 174.7 | 157.6 | **0.93** | 3.81 | 4.17 |
+| Bump | 1 | 1326.3 | 1306.0 | 1309.3 | 0.99 | 1.00 | 1.00 |
+| Bump | 4 | 357.8 | 383.8 | 366.7 | 1.02 | 3.71 | 3.57 |
+| Bump | 16 | 200.6 | 226.7 | 212.3 | 1.06 | 6.61 | 6.17 |
+| Bump | 32 | 179.6 | 207.7 | 197.1 | 1.10 | 7.39 | 6.64 |
+| Queen | 1 | 3055.2 | 3050.1 | 3054.1 | 1.00 | 1.00 | 1.00 |
+| Queen | 4 | 791.3 | 811.1 | 796.8 | 1.01 | 3.86 | 3.83 |
+| Queen | 16 | 291.3 | 345.3 | 318.7 | 1.09 | 10.49 | 9.58 |
+| Queen | 32 | 223.8 | 268.6 | 265.5 | 1.19 | 13.65 | 11.50 |
+
+(The 1-GPU runs predate the butterfly fix, which does not affect one rank:
+it has no rounds and no peers. The 4-GPU runs are on one node, where every
+round is LSA; the 16- and 32-GPU runs are with the fix.)
+
+### Time per iteration, 4 A100s (10,000 iterations)
+
+| Matrix | GPUs | aCG µs/iter | Triton graph | Triton GIN | GIN / aCG |
+|---|---|---|---|---|---|
+| Serena | 2 | 478.0 | 516.4 | 476.6 | 1.00 |
+| Serena | 4 | 294.3 | 335.5 | 303.6 | 1.03 |
+| Bump | 2 | 904.2 | 885.1 | 845.8 | **0.94** |
+| Bump | 4 | 494.5 | 531.2 | 485.2 | **0.98** |
+| Queen | 2 | 2020 | 2057.1 | 2001.5 | **0.99** |
+| Queen | 4 | 1055 | 1088.7 | 1045.5 | **0.99** |
+
+On one node every exchange is LSA, and the GIN variant matches or beats
+aCG: from 3% slower (Serena, 4 GPUs) to 6% faster (Bump, 2 GPUs), and
+3–10% faster than the CUDA-graph variant.
+
+### Profile: where the 32-GPU iteration goes
+
+Bump on 32 GPUs, 500 iterations, Nsight Systems tracing each node of the
+graph (`gin/profile.sbatch`, analysed by `gin/kernel_times.py`). GPU time
+per iteration of each kernel, mean over the 32 ranks (largest rank in
+brackets); a communication kernel's time includes waiting for its peers.
+
+| Kernel | µs per iteration |
+|---|---|
+| butterfly reductions (p·t and r·r) | 110.0 (114.7) |
+| SpMV, inner and outer | 45.9 (50.6) |
+| halo send | 29.0 (36.3) |
+| halo wait | 7.3 (12.5) |
+| dot products (partials and reduce) | 7.5 |
+| daxpy, daxpy, daypx | 6.4 |
+| use counters | 0.8 |
+| **iteration (wall)** | **217.8** |
+
+(Tracing every graph node slows the iteration from 197 to 218 µs.)
+
+**What this shows.**
+
+1. **GIN is the fastest Triton variant on several GPUs.** On MareNostrum 5
+   it is 1–10% faster than the CUDA-graph variant at 4, 16 and 32 GPUs, and
+   it beats aCG on Serena at 32 GPUs (157.6 against 169.1 µs). Elsewhere it
+   is 1–19% slower than aCG; the gap is largest where aCG scales furthest
+   (Queen on 32 GPUs).
+2. **The halo is cheaper than aCG's.** Sending and waiting take 36 µs of
+   the 32-GPU iteration on Bump, against 68 µs for aCG's NCCL halo
+   (section 7).
+3. **The reductions are now the cost.** Half of the iteration (110 µs) is
+   the two butterfly reductions, 55 µs each, against 33–57 µs for each of
+   aCG's NCCL allreduces at the same scale (section 7, including waiting).
+   With 4 GPUs per node, three of the five rounds cross nodes, and each
+   cross-node round is a GIN put and a wait for the partner's, which the
+   device API test timed at about 18 µs between two nodes (`NOTES.md`).
+   The first version, where every rank sent to every other, took 304 µs per
+   iteration in its reductions (wrong results at that scale too, from the
+   signal bug), so the butterfly is a 2.8× improvement, but not yet
+   NCCL's latency.
+
+Ways to cut the reductions further (not tried): reduce within the node
+over NVLink first and run the butterfly between nodes only (three GIN
+rounds either way on 8 nodes, but one GPU per node sends); or a pipelined
+CG with one reduction per iteration, compared against aCG's own pipelined
+solver.
+
+**Reproduce.** `gin/build.sh` first (bitcode and host library; needs
+clang 20 and the CUDA 12.2 headers of the HPC SDK, see the script). Locally:
+`torchrun --standalone --nproc-per-node N cg_gin.py <parts dir> --b <b.mtx>
+--tol 0 --maxiter 10000 --acg-x <aCG x> --out <dir>` (outputs
+`~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`). On MareNostrum
+5: `sbatch ... --export=ALL,GPUS=N,STEPS=triton,PROGRAM=cg_gin.py
+mn5/scaling.sbatch` (writes `<m>/np<N>/triton-gin/`), `sbatch --nodes=N
+gin/check.sbatch` and `sbatch --nodes=8 --export=ALL,GPUS=32
+gin/profile.sbatch`.
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -868,6 +1077,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | Triton, several GPUs | `~/matrices/<m>/triton-mgpu/np{2,4}-{fixed,tol*}/` (`result.json`, `history.npy`, `x.npy`) and `.log`; Bump's SpMV-configuration reruns in `np4-fixed-cfg-*/` |
 | Profiles (section 6) | `~/matrices/Bump_2911/profile/` (Nsight Systems traces of both solvers, aCG's log) |
 | CUDA-graph variant (section 8) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/` and `.log`; MareNostrum 5: `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/triton-graph/` and `triton-graph.log` |
+| NCCL GIN variant (section 9) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/triton-gin/` and `triton-gin.log`, the 32-GPU profile in `Bump_2911/np32/profile-gin/` (SQLite exports only on MareNostrum 5), the cross-node checks in `gin-check/`, job logs in `logs/` |
 | MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |
 
 Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
@@ -875,4 +1085,5 @@ Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
 single-GPU comparisons with `compare_acg.py`; partitions with
 `mtxpartition --parts=N -v <m>.mtx > <m>-partsN.mtx`, then `partition.py`).
 The tests run with
-`cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition test_cg_dist`.
+`cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition test_cg_dist test_cg_graph test_cg_gin`
+(`test_cg_gin` needs `gin/build.sh` to have been run).
