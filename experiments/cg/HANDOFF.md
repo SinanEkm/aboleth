@@ -21,6 +21,7 @@ communication moves to Aboleth, the compiler this repo is about.
 | 0 | aCG multi-GPU baseline (1, 2, 4 GPUs) | done: fixed-iteration and converged runs, tables below |
 | 1 | `partition.py`: per-rank matrix pieces and halo plans, cached | done, checked against aCG |
 | 2 | `triton-acg-dist` (`cg_dist.py`): multi-GPU Triton CG over NCCL | done: correct against aCG; **does not scale yet** (host overhead, see Phase 2 result) |
+| — | profiles (Bump, 4 A100s) and scaling to 32 H100s on MareNostrum 5 | done, asked for by the user: `RESULTS.md` sections 6 and 7 |
 | 3 | comparison and benchmark harness against aCG, with per-phase timings | **next; needs the user's go-ahead** |
 | 4 | optimizations (see below), then Aboleth | not started |
 
@@ -81,8 +82,14 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
 | Matrix | Rows | Nonzeros (both triangles) | Read time (`.mtx`) |
 |---|---|---|---|
 | `Serena/Serena.mtx` | 1,391,349 | 64,531,701 | ~16 s |
+| `Bump_2911/Bump_2911.mtx` | 2,911,419 | 127,729,899 | ~30 s |
 | `Queen_4147/Queen_4147.mtx` | 4,147,110 | 329,499,284 | ~78–115 s |
 
+- `Bump_2911/Bump_2911.mtx` is a symbolic link to
+  `/DATA/sekmekcibasi23/sc26-ae-suitesparse-mtx/mtx/Bump_2911.mtx` (identical
+  to SuiteSparse's archive). The SuiteSparse download host (`*.r2.dev`) is
+  blocked from this machine; look under `/DATA/sekmekcibasi23` for other
+  matrices before downloading. Bump's converged runs use tol 1e-2, as Queen's.
 - `<m>/<m>-fixed-10000/b.mtx`: the right-hand side b = A·1 (`%.17g`) used by
   every run so far. The exact solution is x = 1.
 - `<m>/parts/<m>-parts{2,4}.mtx`: mtxpartition partition vectors. Parts are
@@ -106,7 +113,9 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
 | `compare_acg.py` | Single-GPU comparison: runs aCG as a subprocess (`--comm none`) and the Triton arms on the same b, then reports iterations, the residual the solver stopped on, the recomputed true residual, the error against x = 1, time and x differences. |
 | `matrices.py` | `CsrMatrix` (int64 row pointers, int32 columns, float64 values), Poisson generators, MatrixMarket reader. `load(spec, device="cpu")` gives a host CSR. |
 | `partition.py` | **Phase 1.** Splits a matrix by a partition file into per-rank `Part`s, checks them, and caches them. `partition.load(dir, rank, device)` reads one rank. |
-| `cg_dist.py` | **Phase 2.** `triton-acg-dist`: one process per GPU under `torchrun`; `Halo` (pack kernel + grouped `batch_isend_irecv` on a comm stream), `Spmv` (inner, then outer with accumulate), `solve` (aCG's iteration), distributed true residual and error, gather of x. `--acg-x` reports the x difference against aCG. |
+| `cg_dist.py` | **Phase 2.** `triton-acg-dist`: one process per GPU under `torchrun`; `Halo` (pack kernel + grouped `batch_isend_irecv` on a comm stream), `Spmv` (inner, then outer with accumulate), `solve` (aCG's iteration), distributed true residual and error, gather of x. `--acg-x` reports the x difference against aCG; `--nvtx` names each step of an iteration for nsys (3% slower, off by default). |
+| `profiling/` | Analysis of Nsight Systems traces: `iters.py` (iterations, launches paired with GPU work), `compare.py` (aCG and Triton per step), `nvtx_only.py` (Triton host time per NVTX range), `scaling.py` (MareNostrum 5 tables: time per iteration, x difference, profile breakdown). See `RESULTS.md` sections 6 and 7. |
+| `mn5/` | MareNostrum 5 jobs: `env.sh` (modules, venv, NCCL), `rank.sh` (torch rank variables from Slurm), `partition.sbatch` (caches, CPU queue), `check.sbatch` (tests and aCG on one node), `scaling.sbatch` (both solvers, timed and profiled, on `GPUS` GPUs). Work directory `/gpfs/scratch/etur02/koc037305/cg-scaling/`; aCG built there in `acg-build/` from `~/repos/aCG/aCG-main` (identical to the local aCG; its METIS in `~/opt` needs `-lm`). `acc_debug` takes one job per user at a time; 1 GPU needs `--gpus-per-node=1`. Open MPI's UCX prints a version warning on stdout, so `scaling.sbatch` filters aCG's x. |
 | `test_cg_dist.py` | 1 rank bit for bit against `triton-acg`; 2 and 4 ranks (torchrun subprocesses, slabs and scattered rows) against it to rounding. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_cg_dist`. |
 | `test_partition.py` | `unittest` tests for `partition.py`. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition`. |
 
@@ -182,6 +191,9 @@ Checks done:
   are both caught by `check`.
 
 ## Baseline: aCG numbers to compare against
+
+Bump_2911's baseline (same procedure) is in `RESULTS.md` sections 1 and 3,
+which hold every matrix's numbers with explanations.
 
 All runs use b = A·1 from `<m>-fixed-10000/b.mtx`, x0 = 0, `--comm nccl`,
 and the partition files above. The 1-GPU rows are the earlier `--comm none`

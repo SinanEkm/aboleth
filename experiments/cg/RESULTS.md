@@ -3,21 +3,35 @@
 Every measurement made so far in `experiments/cg/`, with what each one shows.
 aCG's CUDA CG (`acg-cuda --solver acg`) is the baseline throughout. For the
 plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
-2026-11-30.
+2026-12-03 (section 7, scaling to 32 GPUs on MareNostrum 5, added).
 
 ## Summary
 
-- **The Triton CG gives the same answers as aCG, on 1, 2 and 4 GPUs.** On one
-  GPU the multi-GPU solver reproduces the single-GPU `triton-acg` solver bit
-  for bit. On 2 and 4 GPUs it agrees with aCG to within rounding, which is
-  the most that can be expected (see "What correct means on several GPUs").
-- **On one GPU, the Triton solver is as fast as aCG**: 1–1.3% slower
-  (833 vs 822 µs per iteration on Serena, 3893 vs 3839 on Queen).
-- **On several GPUs, it does not speed up yet.** On 4 GPUs aCG is 2.5× faster
-  on Serena and 1.3× faster on Queen. The cause is measured: Python and
-  `torch.distributed` spend about 570 µs of CPU time per iteration, and the
-  CPU waits for the GPU once per iteration, so that time adds directly to
-  every iteration. The GPU work itself is not the problem.
+- **The Triton CG gives the same answers as aCG, on 1, 2 and 4 GPUs, for all
+  three matrices.** On one GPU the multi-GPU solver reproduces the single-GPU
+  `triton-acg` solver bit for bit. On 2 and 4 GPUs it agrees with aCG to
+  within rounding, which is the most that can be expected (see "What correct
+  means on several GPUs").
+- **On one GPU, the Triton solver matches aCG's speed**: 1.3–1.4% slower on
+  Serena and Queen, 5.4% faster on Bump_2911.
+- **On several GPUs, it does not speed up as aCG does yet.** On 4 GPUs aCG is
+  2.5× faster on Serena, 1.7× on Bump and 1.3× on Queen. The cause is
+  measured: Python and `torch.distributed` spend about 570 µs of CPU time per
+  iteration, and the CPU waits for the GPU once per iteration, so that time
+  adds directly to every iteration. The GPU work itself is not the problem.
+- **Profiles of both solvers confirm it, step by step** (section 6). On 4
+  GPUs (Bump) the GPU work per iteration is the same in both, about 470 µs,
+  and the Triton SpMV is 3% faster than cuSPARSE. aCG's CPU issues an
+  iteration in about 200 µs and then waits for the GPU; Triton's needs about
+  750 µs, so the GPUs wait for it.
+- **On MareNostrum 5, 1 to 32 H100 GPUs (section 7), the gap grows with
+  scale.** On one GPU the two solvers are equally fast (within 2%), and on
+  every GPU count Triton's x agrees with aCG's to within rounding. aCG
+  speeds up to 3.8× (Serena), 7.4× (Bump) and 13.7× (Queen) on 32 GPUs;
+  Triton is fastest at 4 GPUs on Serena and Bump and at 16 on Queen, and
+  slower beyond, so on 32 GPUs it is 3.9–5.0× slower than aCG. The cause is
+  the same CPU cost, which grows with the number of halo neighbours, and
+  every rank waits for the slowest CPU at each allreduce.
 
 ## Setup
 
@@ -28,14 +42,17 @@ timed runs.
 
 **Matrices** (symmetric positive definite, from the SuiteSparse collection):
 
-| Matrix | Rows | Nonzeros | Nonzeros per row |
-|---|---|---|---|
-| Serena | 1,391,349 | 64,531,701 | 46 |
-| Queen_4147 | 4,147,110 | 329,499,284 | 79 |
+| Matrix | Rows | Nonzeros | Nonzeros per row | Converged runs use |
+|---|---|---|---|---|
+| Serena | 1,391,349 | 64,531,701 | 46 | tol 1e-9 |
+| Bump_2911 | 2,911,419 | 127,729,899 | 44 | tol 1e-2 |
+| Queen_4147 | 4,147,110 | 329,499,284 | 79 | tol 1e-2 |
 
-Queen is about 5× more work per iteration than Serena. It is also much harder
-to solve: in the same number of iterations its residual falls far less (see
-below).
+Per iteration, Bump is about 2× Serena's work and Queen about 5×. Serena
+converges easily. Bump and Queen are hard: after 10,000 iterations their
+residual is still only down to 2–6e-2, so their converged runs stop at
+1e-2, a tolerance reached in 13,000–35,000 iterations. Bump's tolerance was
+chosen after its 10,000-iteration run, to match Queen's.
 
 **The problem solved.** b = A·1, written once to a file with 17 significant
 digits and read by every solver, so all solvers solve the same system and the
@@ -60,44 +77,55 @@ in both.
 - *Residual*: ‖r‖/‖b‖, the recurrence residual the solver stopped on.
 - *True residual*: ‖b − A·x‖/‖b‖, recomputed afterwards from the returned x.
 - *Error*: ‖x − 1‖/‖1‖, the distance from the exact solution.
-- *x diff*: ‖x_Triton − x_aCG‖/‖x_aCG‖, how far two solvers' answers are apart.
+- *x diff*: ‖x_a − x_b‖/‖x_b‖, how far two solvers' answers are apart.
 - *µs/iter*: solve time divided by iterations, excluding setup. On several
   GPUs it is the slowest process's time.
 
-A note on the error: Serena's error stays at 0.0814 and Queen's near 0.81
-even after the residual has converged. Both matrices are badly conditioned,
-so a small residual does not mean x is close to 1. All solvers show the same
-values, so this is a property of the problems, not of any solver.
+A note on the error: it stays at 0.081 for Serena and 0.84–0.94 for Bump and
+Queen even after the residual has converged. These matrices are badly
+conditioned, so a small residual does not mean x is close to 1. All solvers
+show the same values, so this is a property of the problems, not of any
+solver.
 
 ## 1. Single GPU: the Triton solvers against aCG
 
-### Run to convergence (Serena tol 1e-9, Queen tol 1e-2)
+### Run to convergence
 
-| Matrix | Solver | Iterations | µs/iter | vs aCG | True residual | Error | x diff vs aCG |
-|---|---|---|---|---|---|---|---|
-| Serena | aCG | 29,245 | 822.4 | — | 9.823e-10 | 0.08143930 | — |
-| Serena | `triton-acg` | 29,229 | 833.0 | +1.3% | 9.871e-10 | 0.08143930 | 1.5e-8 |
-| Serena | `triton` | 29,259 | 926.1 | +12.6% | 9.859e-10 | 0.08143930 | 2.1e-9 |
-| Queen | aCG | 34,971 | 3838.9 | — | 9.759e-3 | 0.8132 | — |
-| Queen | `triton-acg` | 34,783 | 3893.4 | +1.4% | 9.546e-3 | 0.8142 | 4.5e-3 |
-| Queen | `triton` | 34,848 | 4261.5 | +11.0% | 9.683e-3 | 0.8137 | 2.2e-3 |
+| Matrix | Solver | Iterations | vs aCG | µs/iter | vs aCG | True residual | Error | x diff vs aCG |
+|---|---|---|---|---|---|---|---|---|
+| Serena | aCG | 29,245 | — | 822.4 | — | 9.823e-10 | 0.08143930 | — |
+| Serena | `triton-acg` | 29,229 | −0.05% | 833.0 | +1.3% | 9.871e-10 | 0.08143930 | 1.5e-8 |
+| Serena | `triton` | 29,259 | +0.05% | 926.1 | +12.6% | 9.859e-10 | 0.08143930 | 2.1e-9 |
+| Bump | aCG | 13,795 | — | 1665.7 | — | 8.690e-3 | 0.8424 | — |
+| Bump | `triton-acg` | 13,678 | −0.85% | 1574.2 | −5.5% | 9.995e-3 | 0.8430 | 4.8e-3 |
+| Bump | `triton` | 13,311 | −3.5% | 1751.9 | +5.2% | 9.767e-3 | 0.8454 | 2.6e-2 |
+| Queen | aCG | 34,971 | — | 3838.9 | — | 9.759e-3 | 0.8132 | — |
+| Queen | `triton-acg` | 34,783 | −0.54% | 3893.4 | +1.4% | 9.546e-3 | 0.8142 | 4.5e-3 |
+| Queen | `triton` | 34,848 | −0.35% | 4261.5 | +11.0% | 9.683e-3 | 0.8137 | 2.2e-3 |
 
-**What this shows.** Both Triton solvers converge in the same number of
-iterations as aCG, to within 0.1% on Serena and 0.5% on Queen. The true
+**What this shows.** All solvers meet the tolerance, and for each the true
 residual equals the recurrence residual, so the solvers' internal residual
-can be trusted. On Serena the error is identical to 8 digits.
+can be trusted. On Serena the iteration counts agree within 0.05% and the
+error is identical to 8 digits. On Bump and Queen the counts differ by up to
+3.5%, for the reason explained in section 4 ("Why converged runs on Bump and
+Queen stop at different iterations"): their residual hovers just above the
+tolerance for thousands of iterations, so where it first dips below is
+sensitive to rounding. The larger x differences on Bump (up to 2.6e-2) follow
+from stopping at different iterations, not from different arithmetic. The
+fixed-iteration runs below, where every solver does the same work, show
+that.
 
-`triton-acg`, which mirrors aCG kernel for kernel, is within 1.4% of aCG's
-speed. The cuSPARSE SpMV and cuBLAS dot products are replaced with Triton
-kernels at almost no cost. The fused `triton` solver launches fewer kernels
-but is 11–13% slower. Fusing does not pay off on matrices this large: each
-iteration takes 0.8–4 ms of GPU work, so a few launches saved are a small
-fraction of it.
+**Speed.** `triton-acg`, which mirrors aCG kernel for kernel, is within 1.4%
+of aCG on Serena and Queen and 5.5% faster on Bump. It issues the same
+sequence of operations; only the SpMV and dot product kernels are
+implemented differently (Triton instead of cuSPARSE and cuBLAS). On Bump the
+SpMV alone takes 1339 µs of the 1574 µs iteration, so the gain is almost
+certainly the Triton SpMV being faster than cuSPARSE on this matrix.
 
-The iteration counts are not identical because each solver adds the same
-numbers in a different order. In floating point that changes the last bits,
-and over thousands of CG iterations those bits change when the stopping test
-first passes.
+The fused `triton` solver launches fewer kernels but is 5–13% slower. Its
+SpMV also computes the p·t dot product in the same kernel, and that fused
+kernel is slower than the plain SpMV: on Bump, 1537 µs against 1339 µs in
+the SpMV tuning. The 200 µs lost there outweighs the launches saved.
 
 ### Exactly 10,000 iterations
 
@@ -105,20 +133,23 @@ first passes.
 |---|---|---|---|---|---|
 | Serena | aCG | 823.7 | 9.709e-7 | 0.08144406 | — |
 | Serena | `triton-acg` | 832.4 | 9.550e-7 | 0.08144402 | 7.1e-6 |
+| Bump | aCG | 1663.5 | 4.356e-2 | 0.86823 | — |
+| Bump | `triton-acg` | 1573.2 | 2.120e-2 | 0.86806 | 1.8e-3 |
 | Queen | aCG | 3842.1 | 5.819e-2 | 0.94076 | — |
 | Queen | `triton-acg` | 3892.3 | 6.393e-2 | 0.94079 | 5.7e-4 |
 
-**What this shows.** This is a better accuracy test than the converged runs,
-because every solver does the same amount of work and the comparison does not
-depend on when a tolerance happened to be crossed. The errors agree to 5–6
-digits on Serena and 4 digits on Queen.
+**What this shows.** This is the better accuracy test, because every solver
+does the same amount of work and the comparison does not depend on when a
+tolerance happened to be crossed. The errors agree to 5–6 digits on
+Serena and to 3–4 digits on Bump and Queen.
 
-The residuals differ by up to 10% on Queen. That is not an error. CG's
-residual is not monotone: from one iteration to the next it moves up and down
-by up to a factor of 2 on Queen (and about 2 on Serena near iteration 10,000),
-so two correct solvers that round slightly differently are at different points
-of that oscillation. These single-GPU numbers set the scale of differences
-the multi-GPU runs can show and still be correct.
+The residuals differ by up to 2× (Bump). That is not an error. CG's residual
+is not monotone: from one iteration to the next it moves up and down, by a
+factor of about 2 on Serena and Queen and up to 6 on Bump (between 1.3e-2 and
+7.9e-2 over Bump's iterations 9,500–10,000). Two correct solvers that round
+slightly differently sit at different points of that oscillation. These
+single-GPU differences set the scale the multi-GPU runs can show and still
+be correct.
 
 ## 2. How the matrices split across GPUs
 
@@ -134,6 +165,12 @@ owns. *Border* rows also touch rows owned by other GPUs, whose current values
 | Serena | 4 | 1 | 330,981 | 16,855 | 17,111 | 0, 2, 3 | 137 KB |
 | Serena | 4 | 2 | 329,247 | 18,590 | 18,877 | 0, 1, 3 | 153 KB |
 | Serena | 4 | 3 | 332,568 | 15,270 | 15,954 | 0, 1, 2 | 124 KB |
+| Bump | 2 | 0 | 1,423,711 | 31,998 | 32,004 | 1 | 256 KB |
+| Bump | 2 | 1 | 1,423,706 | 32,004 | 31,998 | 0 | 256 KB |
+| Bump | 4 | 0 | 694,601 | 33,253 | 33,923 | 1, 2, 3 | 271 KB |
+| Bump | 4 | 1 | 690,761 | 37,094 | 38,077 | 0, 2, 3 | 304 KB |
+| Bump | 4 | 2 | 687,433 | 40,422 | 41,103 | 0, 1, 3 | 331 KB |
+| Bump | 4 | 3 | 688,342 | 39,513 | 40,308 | 0, 1, 2 | 321 KB |
 | Queen | 2 | 0 | 2,040,945 | 32,610 | 32,628 | 1 | 261 KB |
 | Queen | 2 | 1 | 2,040,927 | 32,628 | 32,610 | 0 | 261 KB |
 | Queen | 4 | 0 | 996,351 | 40,426 | 41,096 | 1, 3 | 327 KB |
@@ -141,18 +178,19 @@ owns. *Border* rows also touch rows owned by other GPUs, whose current values
 | Queen | 4 | 2 | 995,913 | 40,864 | 41,429 | 1, 3 | 330 KB |
 | Queen | 4 | 3 | 994,755 | 42,023 | 42,784 | 0, 1, 2 | 344 KB |
 
-**What this shows.** METIS splits both matrices evenly (owned rows per GPU
-within 1%) with small borders: 2.5–5.5% of a GPU's rows on Serena and 1.6–4.3%
-on Queen. The data exchanged per iteration is 124–365 KB per GPU. Over NVLink,
-at hundreds of GB/s, moving that takes a few microseconds, so on this machine
-the halo's cost is its latency and per-call overhead, not its bandwidth.
+**What this shows.** METIS splits all three matrices evenly (owned rows per
+GPU within 1%) with small borders: 2.5–5.5% of a GPU's rows on Serena,
+2.2–5.6% on Bump, 1.6–4.3% on Queen. The data exchanged per iteration is
+124–365 KB per GPU. Over NVLink, at hundreds of GB/s, moving that takes a few
+microseconds, so on this machine the halo's cost is its latency and per-call
+overhead, not its bandwidth.
 
 **Checked against aCG.** `partition.py` numbers rows and builds the halo
-exactly as aCG does. For all 12 rank layouts above, the number of values each
+exactly as aCG does. For all 18 rank layouts above, the number of values each
 GPU sends and receives, and the number of messages, equal the
 `rank N sends/receives … B/it` lines in aCG's own logs. A simulated
-distributed SpMV on the CPU equals the undistributed one to 5e-16 (Serena) and
-1e-17 (Queen).
+distributed SpMV on the CPU equals the undistributed one to 5e-16 (Serena),
+5e-18 (Bump) and 1e-17 (Queen).
 
 ## 3. aCG on several GPUs (the baseline)
 
@@ -163,35 +201,47 @@ distributed SpMV on the CPU equals the undistributed one to 5e-16 (Serena) and
 | Serena | 1 | 823.7 | 1.00 | 9.709e-7 | 0.08144 | — |
 | Serena | 2 | 478.0 | 1.72 | 1.025e-6 | 0.08144 | 9.9e-6 |
 | Serena | 4 | 294.3 | 2.80 | 1.025e-6 | 0.08144 | 1.0e-5 |
+| Bump | 1 | 1663.5 | 1.00 | 4.356e-2 | 0.86823 | — |
+| Bump | 2 | 904.2 | 1.84 | 2.873e-2 | 0.86819 | 4.5e-4 |
+| Bump | 4 | 494.5 | 3.36 | 3.404e-2 | 0.86811 | 1.3e-3 |
 | Queen | 1 | 3842 | 1.00 | 5.819e-2 | 0.9408 | — |
 | Queen | 2 | 2020 | 1.90 | 6.219e-2 | 0.9408 | 8.1e-4 |
 | Queen | 4 | 1055 | 3.64 | 6.498e-2 | 0.9408 | 4.7e-4 |
 
 ### Run to convergence
 
-| Matrix | GPUs | Iterations | µs/iter | Speedup | Residual | Error | x diff vs aCG on 1 GPU |
+| Matrix | GPUs | Iterations | µs/iter | Speedup (solve time) | Residual | Error | x diff vs aCG on 1 GPU |
 |---|---|---|---|---|---|---|---|
 | Serena | 1 | 29,245 | 822.4 | 1.00 | 9.823e-10 | 0.08144 | — |
 | Serena | 2 | 29,265 | 478.6 | 1.72 | 9.998e-10 | 0.08144 | 6.3e-9 |
 | Serena | 4 | 29,257 | 293.5 | 2.80 | 9.865e-10 | 0.08144 | 4.7e-9 |
+| Bump | 1 | 13,795 | 1665.7 | 1.00 | 8.690e-3 | 0.8424 | — |
+| Bump | 2 | 13,166 | 906.2 | 1.93 | 9.420e-3 | 0.8463 | 3.4e-2 |
+| Bump | 4 | 13,157 | 492.2 | 3.55 | 9.801e-3 | 0.8464 | 3.5e-2 |
 | Queen | 1 | 34,971 | 3839 | 1.00 | 9.759e-3 | 0.8132 | — |
 | Queen | 2 | 34,731 | 2015 | 1.92 | 9.516e-3 | 0.8144 | 5.6e-3 |
 | Queen | 4 | 34,860 | 1056 | 3.65 | 9.509e-3 | 0.8138 | 2.5e-3 |
 
 **What this shows.**
 
-- **Scaling.** aCG reaches 3.65× on 4 GPUs for Queen but only 2.80× for
-  Serena. Each iteration has fixed costs that do not shrink with more GPUs:
-  the halo exchange's latency, two allreduces of one number each, and the
-  CPU-side convergence test. On Serena, each GPU's share of the work is small
-  enough (about 200 µs on 4 GPUs) that these fixed costs are a large fraction
-  of an iteration. Queen has 5× more work per GPU, which hides them.
-- **aCG does not agree with itself bit for bit** across GPU counts. Its 4-GPU
-  x differs from its 1-GPU x by 1e-5 (Serena) and 5e-4 (Queen) after 10,000
-  iterations, and its converged iteration count changes by up to 0.7%. This
-  is the rounding effect described above: splitting the matrix changes the
-  order of additions in the dot products and the SpMV. It sets the scale of
-  "agreement" for our multi-GPU solver.
+- **Scaling.** On 4 GPUs aCG reaches 3.64× on Queen, 3.36× on Bump and 2.80×
+  on Serena: the less work per GPU, the worse it scales. Each iteration has
+  fixed costs that do not shrink with more GPUs: the halo exchange's
+  latency, two allreduces of one number each, and the CPU-side convergence
+  test. On Serena each GPU's share of the work is small (about 200 µs on 4
+  GPUs), so these fixed costs are a large fraction of an iteration. Bump has
+  2× and Queen 5× more work per GPU, which hides them better.
+- **aCG does not agree with itself bit for bit** across GPU counts. After
+  10,000 iterations its 4-GPU x differs from its 1-GPU x by 1e-5 (Serena),
+  1.3e-3 (Bump) and 5e-4 (Queen). Splitting the matrix changes the order of
+  additions in the dot products and the SpMV, so the last bits differ, and
+  over thousands of CG iterations those differences grow. Converged, its
+  iteration count changes by up to 0.7% on Queen and 4.6% on Bump (13,795 on
+  1 GPU, 13,166 on 2). This sets the scale of "agreement" for our multi-GPU
+  solver.
+- The Bump converged speedups (1.93, 3.55) are slightly higher than the
+  per-iteration speedups (1.84, 3.36) only because the multi-GPU runs happened
+  to stop 4.6% earlier.
 
 ## 4. Triton on several GPUs: correctness
 
@@ -206,26 +256,31 @@ rounding produces and no larger. Concretely:
 1. The true residual, recomputed independently, matches the residual the
    solver reports, so the distributed SpMV and the halo give the right
    product.
-2. With a fixed iteration count, the error matches aCG's to about 4 digits,
-   and the x difference from aCG is no larger than aCG's own 1-GPU vs N-GPU
-   difference.
-3. When run to convergence, both meet the tolerance, and the iteration count
-   agrees within the spread seen in sections 1 and 3, as long as the residual
-   crosses the tolerance cleanly (see the Queen caveat below).
+2. With a fixed iteration count, the error matches aCG's to the digits the
+   single-GPU comparison matches (section 1), and our x is no further from
+   aCG's than the correct solutions are from each other (aCG on 1, 2 and 4
+   GPUs, and `triton-acg`).
+3. When run to convergence, both meet the tolerance. Iteration counts agree
+   within the spread seen in sections 1 and 3, which is tight on Serena and
+   wide on Bump and Queen.
 
 ### One GPU: identical to the single-GPU solver
 
-Serena, 10,000 iterations, the same SpMV configuration and the same b:
+10,000 iterations, the same SpMV configuration and the same b:
 
-| Solver | µs/iter | Final r·r | Residual history | x |
-|---|---|---|---|---|
-| `triton-acg` | 831.7 | 41068536500259912 | — | — |
-| `triton-acg-dist`, 1 GPU | 851.9 | 41068536500259912 | bitwise equal | bitwise equal |
+| Matrix | Solver | µs/iter | Final r·r | Residual history | x |
+|---|---|---|---|---|---|
+| Serena | `triton-acg` | 831.7 | 41068536500259912 | — | — |
+| Serena | `triton-acg-dist`, 1 GPU | 851.9 | 41068536500259912 | bitwise equal | bitwise equal |
+| Bump | `triton-acg` | 1575.0 | 3.308306095457743e+26 | — | — |
+| Bump | `triton-acg-dist`, 1 GPU | 1577.5 | 3.308306095457743e+26 | bitwise equal | bitwise equal |
 
-**What this shows.** All 10,001 residuals and all 1.39 million entries of x
-are identical, so the multi-GPU code adds nothing that changes the arithmetic
-when there is nothing to exchange. The extra 20 µs per iteration is the cost
-of the two NCCL allreduce calls, which are still made on one GPU.
+**What this shows.** All 10,001 residuals and every entry of x (1.39 million
+on Serena, 2.91 million on Bump) are identical. The multi-GPU code adds
+nothing that changes the arithmetic when there is nothing to exchange. The
+extra 2.5–20 µs per iteration is the cost of the two NCCL allreduce calls,
+which are still made on one GPU; on Bump it is hidden behind the longer GPU
+work.
 
 ### Two and four GPUs, 10,000 iterations
 
@@ -237,16 +292,55 @@ does not use any of our partitioning or halo code.
 |---|---|---|---|---|---|
 | Serena | 2 | 1.081e-6 (1.025e-6) | 0.081444 (0.081444) | 3.8e-6 | 9.9e-6 |
 | Serena | 4 | 1.013e-6 (1.025e-6) | 0.081444 (0.081444) | 2.1e-6 | 1.0e-5 |
+| Bump | 2 | 2.367e-2 (2.873e-2) | 0.86818 (0.86819) | 1.3e-4 | 4.5e-4 |
+| Bump | 4 | 2.321e-2 (3.404e-2) | 0.86784 (0.86811) | 2.8e-3 | 1.3e-3 |
 | Queen | 2 | 6.506e-2 (6.220e-2) | 0.940777 (0.940801) | 4.3e-4 | 8.1e-4 |
 | Queen | 4 | 6.365e-2 (6.498e-2) | 0.940818 (0.940782) | 6.5e-4 | 4.7e-4 |
 
-**What this shows.** The errors agree with aCG's to 6 digits on Serena and 4
-on Queen. Our x is closer to aCG's on the same GPU count than aCG's 1-GPU and
-N-GPU answers are to each other (Serena), or the same size (Queen, 4–7e-4
-against 5–8e-4). The residuals are within the normal up-and-down oscillation
-described in section 1. The true residual equals the residual the solver
-reported to 4 digits, so the distributed SpMV is right. The halo moves exactly
-as many bytes per GPU as aCG's logs report.
+**What this shows.** On Serena and Queen, and on Bump with 2 GPUs, the errors
+agree with aCG's to 4–6 digits, and our x is as close to or closer to aCG's
+on the same GPU count than aCG's 1-GPU and N-GPU answers are to each other.
+The residuals are within the normal up-and-down oscillation described in
+section 1. The true residual equals the residual the solver reported, so the
+distributed SpMV is right. The halo moves exactly as many bytes per GPU as
+aCG's logs report.
+
+**Bump on 4 GPUs needed a closer look.** Its x is 2.8e-3 from aCG's, twice
+aCG's own 1-vs-4 difference, and its error agrees to 3 digits rather than 4.
+To tell a bug from rounding, all six correct-by-construction solutions were
+compared pairwise (‖xi − xj‖/‖xj‖):
+
+|  | aCG 1 | aCG 2 | aCG 4 | Triton 1 | Triton 2 | Triton 4 |
+|---|---|---|---|---|---|---|
+| aCG 1 | — | 4.5e-4 | 1.3e-3 | 1.8e-3 | 5.8e-4 | 4.2e-3 |
+| aCG 2 | 4.5e-4 | — | 8.8e-4 | 1.4e-3 | 1.3e-4 | 3.7e-3 |
+| aCG 4 | 1.3e-3 | 8.8e-4 | — | 4.8e-4 | 7.5e-4 | 2.8e-3 |
+| Triton 1 | 1.8e-3 | 1.4e-3 | 4.8e-4 | — | 1.2e-3 | 2.4e-3 |
+| Triton 2 | 5.8e-4 | 1.3e-4 | 7.4e-4 | 1.2e-3 | — | 3.6e-3 |
+| Triton 4 | 4.2e-3 | 3.7e-3 | 2.8e-3 | 2.4e-3 | 3.6e-3 | — |
+
+The five other solutions differ from one another by 1.3e-4 to 1.8e-3. Even
+aCG and `triton-acg` on one GPU differ by 1.8e-3, so on Bump rounding alone
+moves x by about 1e-3 after 10,000 iterations. Triton on 4 GPUs sits 2.4–4.2e-3
+from the rest: at the edge of the group, not far outside it.
+
+The deciding test: the 4-GPU run was repeated with other SpMV configurations.
+The SpMV's BLOCK_K sets the order in which each row's products are added, so
+changing it changes only the rounding:
+
+| Inner / outer SpMV | Error | x diff vs aCG 4 | vs the tuned run |
+|---|---|---|---|
+| 32x16 / 128x16 (tuned run's BLOCK_K) | 0.86781 | 3.1e-3 | 2.8e-4 |
+| 32x16 / 64x8 | 0.86799 | 1.3e-3 | 1.6e-3 |
+| 128x16 / 128x8 | 0.86799 | 1.3e-3 | 1.6e-3 |
+
+Changing BLOCK_K only in the outer SpMV (the border rows' ghost terms, about
+1% of the nonzeros) moves x by 1.6e-3 and brings it to 1.3e-3 from aCG's
+4-GPU x, exactly aCG's own 1-vs-4 difference. So the tuned run's distance was
+rounding: a different order of a few additions grows into differences of a
+few 1e-3 on this matrix. The two runs with the same BLOCK_K are bit for bit
+identical, which also shows the solver is deterministic (block size and warp
+count do not change the result, only the order of additions does).
 
 ### Two and four GPUs, run to convergence
 
@@ -254,31 +348,36 @@ as many bytes per GPU as aCG's logs report.
 |---|---|---|---|---|---|---|
 | Serena, 1e-9 | 2 | 29,229 (29,265) | −0.12% | 9.766e-10 | 0.081439 (0.081439) | 8.2e-9 |
 | Serena, 1e-9 | 4 | 29,315 (29,257) | +0.20% | 9.657e-10 | 0.081439 (0.081439) | 5.5e-10 |
+| Bump, 1e-2 | 2 | 12,891 (13,166) | −2.1% | 9.897e-3 | 0.8480 (0.8463) | 1.6e-2 |
+| Bump, 1e-2 | 4 | 13,730 (13,157) | +4.4% | 9.834e-3 | 0.8427 (0.8464) | 3.3e-2 |
 | Queen, 1e-2 | 2 | 34,457 (34,731) | −0.79% | 9.788e-3 | 0.8156 (0.8144) | 5.4e-3 |
 | Queen, 1e-2 | 4 | 33,817 (34,860) | −3.0% | 9.711e-3 | 0.8186 (0.8138) | 2.3e-2 |
 
 **What this shows.** On Serena the iteration counts agree within 0.2%, the
 error is identical to 6 digits, and x agrees with aCG's to 1e-8 or better.
 
-On Queen the 4-GPU run stopped about 1,000 iterations (3%) before aCG did, so
-its x is slightly less converged: error 0.8186 against aCG's 0.8138, and x
-differs by 2.3e-2. This is not an arithmetic error; it is when the stopping
-test happened to pass:
+On Bump and Queen all runs meet the tolerance, but stop at iterations up to
+4.4% apart, and x differs accordingly (an extra 600 iterations, as Bump on 4
+GPUs ran, lowers the error from 0.8464 to 0.8427). The differences are of
+the same size as aCG's own: aCG on 2 or 4 GPUs stops 4.6% earlier than aCG on
+1 GPU, and its x then differs by 3.4–3.5e-2.
 
-| Queen, 4 GPUs | Residual / tolerance, lowest | median | highest |
-|---|---|---|---|
-| Last 4,000 iterations before stopping | 1.05 | 1.65 | 2.67 |
-| Last 1,000 iterations | 1.05 | 1.54 | 2.21 |
-| Last 200 iterations | 1.05 | 1.53 | 2.15 |
+#### Why converged runs on Bump and Queen stop at different iterations
+
+| Run | Residual / tolerance in the last 2,000–4,000 iterations: lowest | median | highest | First time below 1.2× the tolerance | Stopped |
+|---|---|---|---|---|---|
+| Queen, 4 GPUs (last 4,000) | 1.05 | 1.65 | 2.67 | 31,356 | 33,817 |
+| Bump, 2 GPUs (last 2,000) | 1.01 | 2.07 | 6.77 | 11,189 | 12,891 |
+| Bump, 4 GPUs (last 2,000) | 1.00 | 1.89 | 5.87 | 11,882 | 13,730 |
 
 For thousands of iterations the residual swings between just above the
-tolerance and more than twice it, while its typical value falls only slowly
-(about 1.65× to 1.5× the tolerance over 4,000 iterations). The solver stops
-at the first downward swing that crosses the line, which can come anywhere in
-a window thousands of iterations wide. Any rounding difference, including the
-one between aCG on 1 and 2 GPUs (0.7%), shifts that moment. For Queen at this
-tolerance the fixed-iteration comparison above is the meaningful one, and
-there the solvers agree.
+tolerance and several times it, while its typical value falls only slowly.
+The solver stops at the first downward swing that crosses the line, which can
+come anywhere in a window thousands of iterations wide: Bump on 2 GPUs first
+came within 20% of the tolerance at iteration 11,189 but did not cross it
+until 12,891. Any rounding difference, including the one between aCG on 1 and
+2 GPUs, shifts that moment. For Bump and Queen at this tolerance, the
+fixed-iteration comparison above is the meaningful one.
 
 ### Automated tests (`test_cg_dist.py`, all pass)
 
@@ -291,6 +390,10 @@ there the solvers agree.
   and every GPU exchanges data with every other: the same checks pass. This
   exercises the halo far harder than METIS partitions do.
 
+These grids are well conditioned, so rounding differences do not grow and
+the comparisons can be tight; that is why they agree to 1e-9 while Bump and
+Queen do not.
+
 ## 5. Triton on several GPUs: speed
 
 | Matrix | GPUs | aCG µs/iter | Triton µs/iter | Triton / aCG | aCG speedup | Triton speedup |
@@ -298,15 +401,22 @@ there the solvers agree.
 | Serena | 1 | 823.7 | 832.4 | 1.01 | 1.00 | 1.00 |
 | Serena | 2 | 478.0 | 730.2 | 1.53 | 1.72 | 1.14 |
 | Serena | 4 | 294.3 | 745.9 | 2.53 | 2.80 | 1.12 |
+| Bump | 1 | 1663.5 | 1573.2 | 0.95 | 1.00 | 1.00 |
+| Bump | 2 | 904.2 | 1055.6 | 1.17 | 1.84 | 1.49 |
+| Bump | 4 | 494.5 | 846.2 | 1.71 | 3.36 | 1.86 |
 | Queen | 1 | 3842 | 3892 | 1.01 | 1.00 | 1.00 |
 | Queen | 2 | 2020 | 2151 | 1.06 | 1.90 | 1.81 |
 | Queen | 4 | 1055 | 1365 | 1.29 | 3.64 | 2.85 |
 
 (Fixed 10,000 iterations. The 1-GPU Triton row is `triton-acg`. The converged
-runs give the same per-iteration times within 2%.)
+runs give the same per-iteration times within 3%.)
 
 **What this shows.** The Triton solver stops getting faster beyond 2 GPUs on
-Serena, and loses about 300 µs per iteration to aCG on Queen at 4 GPUs.
+Serena and falls further behind aCG the more GPUs it uses on every matrix.
+On 4 GPUs it is 350–450 µs per iteration slower than aCG on Serena and Bump,
+and 310 µs on Queen: roughly a constant amount, regardless of the matrix.
+That points to a fixed cost per iteration, not to the GPU work, which scales
+with the matrix.
 
 Why: in this design the CPU waits for the GPU once per iteration, to read
 r·r and test convergence, as aCG does. The next iteration can only start
@@ -327,9 +437,12 @@ GPUs (Serena), CPU time per call:
 On 4 GPUs Serena's whole iteration takes aCG 294 µs, and our inner SpMV takes
 about 190 µs of GPU time. The 570 µs of CPU time per iteration is larger than
 all the GPU work, so it decides the iteration time, which therefore stays
-near 730–750 µs on 2 and 4 GPUs. Queen has 5× the GPU work per iteration, so
-the same overhead costs a smaller fraction and Queen still reaches 2.85×.
-aCG issues the same sequence from C, where each call costs a few microseconds.
+near 730–750 µs on 2 and 4 GPUs. Bump has 2× and Queen 5× Serena's GPU work
+per iteration, so part of the same overhead overlaps with GPU work and costs
+a smaller fraction: Bump still reaches 1.86× and Queen 2.85× on 4 GPUs. On 1
+GPU, Triton is as fast as aCG or faster (Bump), so the kernels are not what
+holds it back. aCG issues the same sequence from C, where each call costs a
+few microseconds.
 
 This is a property of driving the GPU from Python, not of the GPU work
 (which is aCG's, kernel for kernel) or of NCCL's data transfer (a few µs at
@@ -339,19 +452,329 @@ CUDA graph and replay it each iteration. That keeps the same operations on
 the GPU and cuts the CPU cost per iteration to one replay and the convergence
 test.
 
+## 6. Profiles: aCG and Triton step by step
+
+Both solvers on Bump_2911, 4 GPUs, 500 iterations (after their warmups),
+traced with Nsight Systems 2025.6.1
+(`/opt/nvidia/nsight-systems/2025.6.1/bin/nsys`, not on PATH).
+
+**How it was measured.**
+
+- **GPU time.** Both runs traced with the same settings
+  (`--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none`). Each kernel and
+  copy is matched to the host call that launched it, and labelled with the
+  CG step it belongs to, in launch order. The two solvers issue the same
+  steps in the same order (aCG's loop is `acgsolvercuda_solvempi` in
+  `acg/cgcuda.c`).
+- **Host time, aCG.** aCG has no NVTX ranges, so a step's host time is the
+  time from the end of the previous step's launch call to the end of this
+  step's.
+- **Host time, Triton.** From NVTX ranges (`cg_dist.py --nvtx`, which names
+  each step), in a second trace that records NVTX only. CUDA tracing adds a
+  cost to every CUDA call: it slowed Triton from 846 to 1307 µs per iteration
+  and aCG only from 495 to 550, because Triton makes more and slower calls.
+  The NVTX-only trace ran at 871 µs per iteration, close to the 862 µs of an
+  untraced run with `--nvtx` (836 µs without it; the ranges cost 3%, so they
+  are off unless asked for).
+
+**Per step, µs per iteration, mean over 500 iterations and the 4 GPUs:**
+
+| Step | GPU, aCG | GPU, Triton | Host, aCG | Host, Triton |
+|---|---|---|---|---|
+| Halo: pack | 4.0 | 4.2 | 8 | 26 |
+| Halo: send/receive (NCCL) | 45 | **191** | 28 | **201** |
+| SpMV, inner | 379 | **366** | 19 | 37 |
+| Halo: unpack (aCG) / wait (Triton) | 4.1 | — | 6 | 15 |
+| SpMV, outer | 15 | 16 | 16 | 43 |
+| dot p·t | 13 | 16 | 19 | 36 |
+| allreduce p·t (NCCL) | 23 | **197** | 21 | **73** |
+| copy rr → rr_prev | 2.6 | 2.5 | 15 | 19 |
+| r −= α t | 9.7 | 9.1 | 6 | 30 |
+| dot r·r | 12 | 10 | 19 | 35 |
+| allreduce r·r (NCCL) | 13 | **88** | 20 | **65** |
+| copy r·r to the host | 2.2 | 2.1 | 15 | 44 |
+| x += α p | 10 | 9.2 | 7 | 30 |
+| p = β p + r | 7.7 | 7.6 | 6 | 23 |
+| **Host: issue the iteration** | | | **≈200** | **≈750** |
+| **Host: wait for r·r** | | | 346 | 118 |
+
+(aCG's SpMV rows include cuSPARSE's small scaling kernel before each SpMV,
+and its dots include cuBLAS's second reduction kernel, as Triton's include
+its `reduce_kernel`. Triton's host steps sum to 795 µs; the other 76 µs of
+its 871 µs iteration is Python between the ranges. aCG's host times come
+from the CUDA-traced run, so if anything they are slightly high.)
+
+**What this shows.**
+
+1. **The GPU work is the same.** Triton's inner SpMV is 3% faster than
+   cuSPARSE's (366 vs 379 µs), the outer SpMV and the vector kernels are
+   within a microsecond or two, and both copies take the same time. Without
+   waiting, an iteration is about 470 µs of GPU work in both solvers.
+2. **The NCCL rows measure waiting, not communication.** Both solvers send
+   the same bytes with the same NCCL kernels. aCG's allreduces take 13–23 µs,
+   Triton's 88–197 µs, and its halo 191 µs against 45. An NCCL kernel starts
+   on each GPU as soon as that GPU reaches it and then spins until every rank
+   has launched its part, so its duration includes waiting for the slowest
+   rank's CPU. In aCG the CPUs are ahead of the GPUs and arrive together; in
+   Triton they are behind, by different amounts on each rank.
+3. **aCG's CPU runs ahead of its GPU.** It issues the whole iteration in
+   about 200 µs (a few microseconds per call, from C), then waits 346 µs for
+   the GPU. Its iteration time is GPU time.
+4. **Triton's CPU is the bottleneck.** It needs about 750 µs to issue work
+   the GPU finishes in about 470 µs. Its 118 µs wait at the end is mostly
+   waiting for the other ranks' CPUs to reach the allreduce. Where the 750 µs
+   goes, against aCG:
+   - **Halo send/receive: 201 µs against 28.** `dist.batch_isend_irecv`
+     records and waits on CUDA events and checks for stream capture around
+     every send and receive, then `wait()` adds more of the same; the trace
+     shows about 40 such calls before NCCL's one kernel launch.
+   - **The two allreduces: 138 µs against 41.** Each `dist.all_reduce` of one
+     number also creates and destroys a CUDA event.
+   - **Triton kernel launches: about 15–20 µs each, against about 6** for a
+     launch from C. Nine launches per iteration make about 150 µs.
+   - **The two torch copies: 63 µs against 30.**
+
+This is the same conclusion as section 5, now measured per step and against
+aCG directly: the kernels are as fast as aCG's, and the difference is the CPU
+cost of issuing them from Python and `torch.distributed`. The proposed CUDA
+graph (one replay per iteration, not yet approved or tested with NCCL) would
+remove almost all of the 750 µs, leaving the about 470 µs of GPU work against
+aCG's 495 µs iteration.
+
+**Reproduce.** Traces and aCG's log are in `~/matrices/Bump_2911/profile/`
+(`acg-np4.nsys-rep`, `triton-np4.nsys-rep`, `triton-np4-nvtxonly.nsys-rep`);
+they open in the Nsight Systems GUI. The scripts are in
+`experiments/cg/profiling/`: `iters.py` splits a trace into iterations and
+pairs each launch with its GPU work, `compare.py` prints the GPU and host
+columns above, and `nvtx_only.py` the Triton host column. The traces were
+taken with:
+
+```bash
+NSYS=/opt/nvidia/nsight-systems/2025.6.1/bin/nsys
+# Triton: --trace=cuda,nvtx,osrt for the GPU columns, --trace=nvtx for the host column
+$NSYS profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none -o triton-np4 \
+  ../../.venv/bin/torchrun --standalone --nproc-per-node 4 cg_dist.py \
+  ~/matrices/Bump_2911/parts/Bump_2911-parts4 \
+  --b ~/matrices/Bump_2911/Bump_2911-fixed-10000/b.mtx --tol 0 --maxiter 500 --nvtx
+# aCG: the mpirun command from HANDOFF.md, with --max-iterations 500 --residual-rtol 0
+$NSYS profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none -o acg-np4 mpirun -np 4 ...
+$NSYS export -t sqlite -o acg-np4.sqlite acg-np4.nsys-rep   # likewise for the others
+python profiling/compare.py acg-np4.sqlite triton-np4.sqlite
+python profiling/nvtx_only.py triton-np4-nvtxonly.sqlite
+```
+
+## 7. Scaling on MareNostrum 5: 1 to 32 GPUs
+
+Both solvers on Serena, Bump_2911 and Queen_4147, on 1, 4, 16 and 32 GPUs
+of MareNostrum 5's accelerated partition (4 NVIDIA H100 64 GB per node, 80
+CPU cores per node; 16 GPUs are 4 nodes and 32 GPUs 8). Each GPU count
+ran exactly 10,000 iterations of each solver for the timing and the x
+comparison, then three 500-iteration Nsight Systems profiles (aCG, Triton
+with CUDA tracing, Triton with NVTX only), as in section 6.
+
+**Setup, and what was kept identical to the A100 runs.**
+
+- **aCG**: the same source as the A100 runs (`~/repos/aCG/aCG-main` on
+  MareNostrum 5, checked file by file against `~/repos/aCG`; the SC'26
+  artifact's aCG on the same machine is a later, different version and was
+  not used). Built in Release for sm_90 with gcc 13.2, CUDA 12.8 and Open
+  MPI 4.1.5, without NVSHMEM.
+- **NCCL**: aCG is linked to the NCCL that torch uses (2.29.3, from the
+  venv), so both solvers communicate through the same library.
+- **Triton**: the same Triton commit as on the A100 machine, torch 2.13. All
+  7 tests (`test_partition`, `test_cg_dist`) pass on a MareNostrum 5 node.
+- **Inputs**: the same matrix files and b vectors (checksums match). The 4-
+  part partitions are the A100 runs' files; the 16- and 32-part ones were
+  made with `mtxpartition` in the same way. Both solvers read the same
+  partition file, and `partition.py` checks each split against a global
+  SpMV (to 1e-16 or better).
+- **Launch**: one process per GPU with 20 CPU cores, started by `srun`
+  (aCG through PMIx; Triton through `mn5/rank.sh`, which sets torch's
+  rank variables). On 1 GPU, aCG runs as one process and Triton is
+  `cg_dist.py` on one rank, which the tests show is bit for bit the
+  single-GPU `triton-acg` solver.
+
+### Time per iteration (10,000 iterations)
+
+| Matrix | GPUs | aCG µs/iter | Triton µs/iter | Triton / aCG | aCG speedup | Triton speedup |
+|---|---|---|---|---|---|---|
+| Serena | 1 | 644.4 | 660.4 | 1.02 | 1.00 | 1.00 |
+| Serena | 4 | 205.2 | 407.6 | 1.99 | 3.14 | 1.62 |
+| Serena | 16 | 166.8 | 659.3 | 3.95 | 3.86 | 1.00 |
+| Serena | 32 | 169.1 | 843.7 | 4.99 | 3.81 | 0.78 |
+| Bump | 1 | 1326.3 | 1306.4 | 0.98 | 1.00 | 1.00 |
+| Bump | 4 | 357.8 | 539.7 | 1.51 | 3.71 | 2.42 |
+| Bump | 16 | 200.6 | 683.8 | 3.41 | 6.61 | 1.91 |
+| Bump | 32 | 179.6 | 881.1 | 4.91 | 7.39 | 1.48 |
+| Queen | 1 | 3055.2 | 3052.3 | 1.00 | 1.00 | 1.00 |
+| Queen | 4 | 791.3 | 935.0 | 1.18 | 3.86 | 3.26 |
+| Queen | 16 | 291.3 | 704.0 | 2.42 | 10.49 | 4.34 |
+| Queen | 32 | 223.8 | 863.8 | 3.86 | 13.65 | 3.53 |
+
+(Speedups are against the same solver on 1 GPU.)
+
+**What this shows.**
+
+- **One GPU: the same speed.** Triton is within 2% of aCG on all three
+  matrices (2% slower on Serena, 2% faster on Bump, equal on Queen). The
+  H100 is 1.2–1.3× faster than the A100 for both.
+- **aCG scales until communication latency dominates.** On 32 GPUs its GPU
+  work per iteration is 45 µs (Serena) to 115 µs (Queen), but its NCCL
+  operations (the halo and two allreduces, now between nodes) take about
+  150–180 µs. So its iteration stops shrinking at about 170–240 µs: Serena
+  gains nothing beyond 16 GPUs, Bump little, and Queen, with the most work
+  per GPU, keeps scaling to 13.7×.
+- **Triton gets slower beyond 4 GPUs (16 for Queen).** Its time per
+  iteration rises to 840–880 µs on 32 GPUs, whatever the matrix: on 32
+  GPUs it no longer depends on the GPU work, only on the CPU cost and on
+  waiting (next subsection).
+
+### Correctness at every scale
+
+| Matrix | GPUs | Triton x vs aCG x (same GPUs) | aCG x vs aCG x on 1 GPU |
+|---|---|---|---|
+| Serena | 1 / 4 / 16 / 32 | 4.5e-6 / 6.4e-6 / 5.3e-7 / 4.8e-7 | — / 1.0e-5 / 3.6e-6 / 4.0e-6 |
+| Bump | 1 / 4 / 16 / 32 | 2.8e-3 / 3.1e-3 / 2.5e-3 / 2.2e-3 | — / 2.8e-3 / 4.0e-3 / 9.6e-4 |
+| Queen | 1 / 4 / 16 / 32 | 1.9e-3 / 5.7e-4 / 1.3e-3 / 7.0e-4 | — / 7.1e-4 / 1.6e-4 / 2.7e-4 |
+
+(Relative 2-norm differences after 10,000 iterations.) Every difference
+between Triton and aCG is of the size of aCG's own change between GPU
+counts, which is rounding (section 4: splitting the rows changes the order
+of the additions, and on Bump and Queen the differences grow over 10,000
+iterations). Triton's error against the exact solution is the same at every
+scale and as in the A100 runs: 0.081444 on Serena, 0.8680–0.8683 on Bump,
+0.94075–0.94088 on Queen.
+
+### Profiles: where an iteration goes at each scale
+
+From the 500-iteration profiles, µs per iteration, mean over all ranks.
+GPU columns: SpMV (inner and outer), the other kernels and copies, and the
+NCCL kernels (halo and both allreduces; their time includes waiting for
+the other ranks, section 6). Host columns: the time the CPU takes to issue
+an iteration, and its wait for r·r at the end. For Triton the host columns
+and the iteration come from the NVTX-only trace (CUDA tracing inflates
+them), so the GPU and host columns of a Triton row are from two runs.
+
+| Matrix | GPUs | Solver | SpMV | other kernels | NCCL | host: issue | host: wait | iteration |
+|---|---|---|---|---|---|---|---|---|
+| Serena | 1 | aCG | 563 | 78 | — | 44 | 609 | 653 |
+| Serena | 1 | Triton | 573 | 74 | — | 208 | 454 | 661 |
+| Serena | 4 | aCG | 139 | 31 | 49 | 98 | 138 | 236 |
+| Serena | 4 | Triton | 154 | 26 | 209 | 411 | 45 | 456 |
+| Serena | 16 | aCG | 41 | 21 | 133 | 119 | 95 | 214 |
+| Serena | 16 | Triton | 48 | 20 | 662 | 505 | 225 | 730 |
+| Serena | 32 | aCG | 26 | 19 | 148 | 119 | 111 | 230 |
+| Serena | 32 | Triton | 17 | 19 | 958 | 536 | 415 | 951 |
+| Bump | 1 | aCG | 1119 | 202 | — | 43 | 1293 | 1336 |
+| Bump | 1 | Triton | 1109 | 191 | — | 193 | 1111 | 1304 |
+| Bump | 4 | aCG | 282 | 44 | 56 | 96 | 283 | 379 |
+| Bump | 4 | Triton | 293 | 37 | 87 | 405 | 166 | 571 |
+| Bump | 16 | aCG | 73 | 25 | 157 | 120 | 127 | 247 |
+| Bump | 16 | Triton | 82 | 22 | 656 | 515 | 224 | 739 |
+| Bump | 32 | aCG | 41 | 21 | 158 | 120 | 122 | 242 |
+| Bump | 32 | Triton | 46 | 20 | 849 | 548 | 424 | 971 |
+| Queen | 1 | aCG | 2759 | 283 | — | 44 | 3013 | 3057 |
+| Queen | 1 | Triton | 2773 | 273 | — | 201 | 2848 | 3049 |
+| Queen | 4 | aCG | 699 | 60 | 65 | 95 | 710 | 805 |
+| Queen | 4 | Triton | 703 | 48 | 126 | 400 | 555 | 955 |
+| Queen | 16 | aCG | 170 | 29 | 181 | 110 | 222 | 332 |
+| Queen | 16 | Triton | 186 | 24 | 681 | 469 | 264 | 733 |
+| Queen | 32 | aCG | 89 | 25 | 179 | 116 | 164 | 280 |
+| Queen | 32 | Triton | 99 | 22 | 895 | 510 | 418 | 928 |
+
+(Profiling slows aCG's iterations by 1% on 1 GPU to 36% on 32, compared
+with the untraced runs above; Triton's NVTX-only iterations are 0–13%
+slower than its untraced ones.)
+
+**Halo neighbours per rank** (from the partitions), which drive the host
+cost of the halo:
+
+| Matrix | 4 GPUs | 16 GPUs | 32 GPUs |
+|---|---|---|---|
+| Serena | 3 | 8.5 (5–12) | 10.5 (2–16) |
+| Bump | 3 | 9.2 (5–12) | 10.9 (6–15) |
+| Queen | 2.5 (2–3) | 6.0 (3–9) | 8.5 (4–14) |
+
+(Mean, with min–max.)
+
+**Bump, step by step on 4 and 32 GPUs** (host time per step from the
+NVTX-only Triton trace, GPU time from the CUDA-traced runs; µs):
+
+| Step | GPU aCG 4 / 32 | GPU Triton 4 / 32 | host aCG 4 / 32 | host Triton 4 / 32 |
+|---|---|---|---|---|
+| halo send/recv | 38 / 68 | 44 / 185 | 11 / 19 | 100 / 231 |
+| SpMV inner | 273 / 35 | 282 / 39 | 9 / 24 | 21 / 23 |
+| allreduce p·t | 11 / 57 | 35 / 494 | 11 / 11 | 35 / 38 |
+| allreduce r·r | 7 / 33 | 8 / 169 | 11 / 11 | 31 / 31 |
+| wait for r·r | | | 283 / 122 | 166 / 424 |
+| iteration | | | 379 / 242 | 571 / 971 |
+
+**What the profiles show.**
+
+1. **The GPU work keeps matching aCG and shrinks as expected.** Triton's
+   SpMV is within 2% of cuSPARSE on 1 GPU and up to 17% slower on the
+   smaller pieces of 4–16 GPUs (faster on Serena at 32 GPUs), and
+   the other kernels take the same time. On 32 GPUs both do only 40–120 µs
+   of GPU work per iteration.
+2. **aCG is limited by communication latency, not by its CPU.** Its host
+   issues an iteration in 95–120 µs on several GPUs and then waits. Its
+   NCCL kernels grow from about 50–65 µs on 4 GPUs (one node) to about
+   130–180 µs on 16 and 32 (between nodes), which sets its floor of about
+   170–240 µs per iteration.
+3. **Triton's CPU cost grows with the number of neighbours.** Issuing an
+   iteration takes 400–410 µs on 4 GPUs and 470–550 µs on 16 and 32. Almost
+   all of the growth is the halo: on Bump, `batch_isend_irecv` takes the
+   host 100 µs with 3 neighbours and 231 µs with 10.9 on average, about
+   10 µs per send or receive. MareNostrum 5's CPUs issue Triton's iteration
+   faster than the A100 machine's (about 400 against 750 µs on 4 GPUs), but
+   the cost per operation is the same kind.
+4. **Every rank then waits for the slowest CPU.** An allreduce cannot
+   finish until every rank has launched it, so each iteration is paced by
+   the rank whose CPU takes longest, the one with the most neighbours (up
+   to 14–16). This is the growing "wait for r·r" (166 → 424 µs on Bump)
+   and the NCCL kernels of 650–960 µs on 16 and 32 GPUs, which are almost
+   all waiting: aCG's same operations take 130–180 µs.
+
+So on 32 GPUs Triton's iteration (840–880 µs untraced) is the slowest
+rank's CPU time plus communication latency, and the GPU work (about 35–120
+µs) no longer matters. This is the same cause as on one node (sections 5
+and 6), made larger by more neighbours per rank and by waiting across
+ranks. Capturing an iteration as a CUDA graph (proposed, not approved or
+tested with NCCL) would remove the per-operation CPU cost, including the
+per-neighbour halo cost; what would remain is the GPU work and NCCL's
+latency, as in aCG.
+
+**Reproduce.** Scripts are in `experiments/cg/mn5/` (`env.sh`, `rank.sh`,
+`partition.sbatch`, `check.sbatch`, `scaling.sbatch`; see the header of
+each). On MareNostrum 5 everything lives in
+`/gpfs/scratch/etur02/koc037305/cg-scaling/` (`code/`, `matrices/`,
+`acg-build/`, `results/`, `logs/`). The tables come from
+`python profiling/scaling.py results` (time per iteration, x difference,
+profile breakdown; also writes `scaling.json`) and `profiling/compare.py`
+and `nvtx_only.py` (per step). The `acc_debug` queue takes one job per user
+at a time, so the GPU counts ran one after another.
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
+`~/matrices/Bump_2911/Bump_2911.mtx` is a symbolic link to
+`/DATA/sekmekcibasi23/sc26-ae-suitesparse-mtx/mtx/Bump_2911.mtx`, which is
+byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
+`cmp`). The SuiteSparse download host is blocked from this machine.
 
 | Result | Files |
 |---|---|
-| Single-GPU, converged | `~/matrices/compare-serena-3way.json`, `compare-queen-3way-1e-2.json` |
-| Single-GPU, 10,000 iterations | `~/matrices/fixed-10000-Serena.json`, `fixed-10000-Queen_4147.json` (`fixed-10000-serena.json`, lowercase, is an older run with a different b; ignore it) |
+| Single-GPU, converged | `~/matrices/compare-serena-3way.json`, `compare-bump-3way-1e-2.json`, `compare-queen-3way-1e-2.json` |
+| Single-GPU, 10,000 iterations | `~/matrices/fixed-10000-Serena.json`, `fixed-10000-Bump_2911.json`, `fixed-10000-Queen_4147.json` (`fixed-10000-serena.json`, lowercase, is an older run with a different b; ignore it) |
 | Partitions | `~/matrices/<m>/parts/<m>-parts{2,4}.mtx`, pieces and `meta.json` in `<m>-parts{2,4}/` |
 | aCG, several GPUs | `~/matrices/<m>/acg-mgpu/np{2,4}-nccl[-tol*].log`, x in `x-np*.mtx` |
-| Triton, several GPUs | `~/matrices/<m>/triton-mgpu/np{2,4}-{fixed,tol*}/` (`result.json`, `history.npy`, `x.npy`) and `.log` |
+| Triton, several GPUs | `~/matrices/<m>/triton-mgpu/np{2,4}-{fixed,tol*}/` (`result.json`, `history.npy`, `x.npy`) and `.log`; Bump's SpMV-configuration reruns in `np4-fixed-cfg-*/` |
+| Profiles (section 6) | `~/matrices/Bump_2911/profile/` (Nsight Systems traces of both solvers, aCG's log) |
+| MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |
 
 Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
-`torchrun --standalone --nproc-per-node N cg_dist.py <parts dir> --b <b.mtx> …`).
+`torchrun --standalone --nproc-per-node N cg_dist.py <parts dir> --b <b.mtx> …`;
+single-GPU comparisons with `compare_acg.py`; partitions with
+`mtxpartition --parts=N -v <m>.mtx > <m>-partsN.mtx`, then `partition.py`).
 The tests run with
 `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition test_cg_dist`.

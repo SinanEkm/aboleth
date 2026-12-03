@@ -38,6 +38,7 @@ writes result.json, the r.r history (history.npy) and x in global row order
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -59,6 +60,14 @@ import matrices
 import partition
 
 PACK_BLOCK = 1024
+NVTX = False  # --nvtx: name each step of an iteration for nsys
+
+
+def nvtx(name):
+    """An NVTX range named `name` when NVTX is on, else nothing."""
+    if NVTX:
+        return torch.cuda.nvtx.range(name)
+    return contextlib.nullcontext()
 
 
 @triton.jit
@@ -101,10 +110,12 @@ class Halo:
         self.stream.wait_event(ready)
         with torch.cuda.stream(self.stream):
             n = self.index.numel()
-            pack_kernel[(triton.cdiv(n, PACK_BLOCK),)](
-                self.v, self.index, self.send, n, BLOCK=PACK_BLOCK)
-            for work in dist.batch_isend_irecv(self.ops):
-                work.wait()
+            with nvtx("halo pack"):
+                pack_kernel[(triton.cdiv(n, PACK_BLOCK),)](
+                    self.v, self.index, self.send, n, BLOCK=PACK_BLOCK)
+            with nvtx("halo send/recv"):
+                for work in dist.batch_isend_irecv(self.ops):
+                    work.wait()
             self.done.record(self.stream)
 
     def finish(self):
@@ -123,11 +134,14 @@ class Spmv:
         """t = (A v)[:owned]; v has owned + ghost entries and `halo` fills
         its ghosts, started by the caller."""
         p = self.part
-        cg.spmv(p.inner, self.inner, v, t)
-        halo.finish()
+        with nvtx("spmv inner"):
+            cg.spmv(p.inner, self.inner, v, t)
+        with nvtx("halo wait"):
+            halo.finish()
         if p.border:
-            cg.spmv(p.outer, self.outer, v[p.interior:], t[p.interior:],
-                    accumulate=True)
+            with nvtx("spmv outer"):
+                cg.spmv(p.outer, self.outer, v[p.interior:], t[p.interior:],
+                        accumulate=True)
 
 
 def allreduce(x):
@@ -173,26 +187,37 @@ def solve(spmv: Spmv, b, tol, maxiter):
 
     k = 0
     while k < maxiter:
-        halo.start(p_ready)
-        spmv(pg, t, halo)
-        acg_kernels.dot(p, t, pdott, partials, grid)
-        allreduce(pdott)
-        rnrm2sqr_prev.copy_(rnrm2sqr)
-        acg_kernels.daxpy_minus_alpha(rnrm2sqr, pdott, t, r, grid)
-        acg_kernels.dot(r, r, rnrm2sqr, partials, grid)
-        allreduce(rnrm2sqr)
-        copied.record(stream)
-        copystream.wait_event(copied)
-        with torch.cuda.stream(copystream):
-            host_rnrm2sqr.copy_(rnrm2sqr, non_blocking=True)
-        acg_kernels.daxpy_alpha(rnrm2sqr_prev, pdott, p, x, grid)
-        acg_kernels.daypx_beta(rnrm2sqr, rnrm2sqr_prev, p, r, grid)
-        p_ready.record(stream)
-        copystream.synchronize()
-        k += 1
-        history.append(host_rnrm2sqr.item())
-        if math.sqrt(history[-1]) < threshold:
-            break
+        with nvtx("iteration"):
+            halo.start(p_ready)
+            spmv(pg, t, halo)
+            with nvtx("dot p.t"):
+                acg_kernels.dot(p, t, pdott, partials, grid)
+            with nvtx("allreduce p.t"):
+                allreduce(pdott)
+            with nvtx("copy rr_prev"):
+                rnrm2sqr_prev.copy_(rnrm2sqr)
+            with nvtx("r -= alpha t"):
+                acg_kernels.daxpy_minus_alpha(rnrm2sqr, pdott, t, r, grid)
+            with nvtx("dot r.r"):
+                acg_kernels.dot(r, r, rnrm2sqr, partials, grid)
+            with nvtx("allreduce r.r"):
+                allreduce(rnrm2sqr)
+            with nvtx("copy r.r to host"):
+                copied.record(stream)
+                copystream.wait_event(copied)
+                with torch.cuda.stream(copystream):
+                    host_rnrm2sqr.copy_(rnrm2sqr, non_blocking=True)
+            with nvtx("x += alpha p"):
+                acg_kernels.daxpy_alpha(rnrm2sqr_prev, pdott, p, x, grid)
+            with nvtx("p = beta p + r"):
+                acg_kernels.daypx_beta(rnrm2sqr, rnrm2sqr_prev, p, r, grid)
+                p_ready.record(stream)
+            with nvtx("wait for r.r"):
+                copystream.synchronize()
+                k += 1
+                history.append(host_rnrm2sqr.item())
+            if math.sqrt(history[-1]) < threshold:
+                break
     return x, k, torch.tensor(history, dtype=torch.float64)
 
 
@@ -351,13 +376,18 @@ def parse_args(argv=None):
                         metavar="BMxBK/wW", help="skip tuning the outer SpMV")
     parser.add_argument("--acg-x", help="aCG's x (MatrixMarket) to compare "
                         "with")
+    parser.add_argument("--nvtx", action="store_true",
+                        help="mark each step of an iteration with an NVTX "
+                        "range, for nsys")
     parser.add_argument("--out", type=pathlib.Path,
                         help="write result.json, history.npy and x.npy here")
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
+    global NVTX
     args = parse_args(argv)
+    NVTX = args.nvtx
     rank = int(os.environ.get("RANK", 0))
     world = int(os.environ.get("WORLD_SIZE", 1))
     local = int(os.environ.get("LOCAL_RANK", 0))
@@ -387,8 +417,9 @@ def main(argv=None) -> int:
     torch.cuda.synchronize()
     dist.barrier()
     start = time.perf_counter()
-    x, executed, history = solve(spmv, b, args.tol, args.maxiter)
-    torch.cuda.synchronize()
+    with nvtx("solve"):
+        x, executed, history = solve(spmv, b, args.tol, args.maxiter)
+        torch.cuda.synchronize()
     seconds = allreduce_max(torch.tensor(time.perf_counter() - start,
                                          dtype=torch.float64, device=device))
 
