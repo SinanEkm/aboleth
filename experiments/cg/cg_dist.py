@@ -384,7 +384,10 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def main(argv=None) -> int:
+def main(argv=None, solve=solve, warmup=None,
+         solver="triton-acg-dist") -> int:
+    """Run `solve` (timed) after `warmup(spmv, b, iterations)` (default:
+    `solve` itself), and report as `solver`."""
     global NVTX
     args = parse_args(argv)
     NVTX = args.nvtx
@@ -413,7 +416,7 @@ def main(argv=None) -> int:
     for r, c in enumerate(configs):
         say(f"rank {r}: spmv inner/outer {c}")
 
-    solve(spmv, b, 0.0, args.warmup)  # compile, and set up NCCL's P2P
+    (warmup or solve)(spmv, b, 0.0, args.warmup)  # compile, set up NCCL
     torch.cuda.synchronize()
     dist.barrier()
     start = time.perf_counter()
@@ -443,7 +446,7 @@ def main(argv=None) -> int:
                                / np.linalg.norm(xa))
     exact = args.exact_ones
     result = Result(
-        solver="triton-acg-dist",
+        solver=solver,
         matrix=part.inner.name.rsplit(".", 2)[0], ranks=world, rows=part.rows,
         nnz=nnz,
         iterations=executed,

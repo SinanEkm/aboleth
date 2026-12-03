@@ -16,7 +16,9 @@
 #   sbatch --nodes=1 --ntasks-per-node=1 --export=ALL,GPUS=1 mn5/scaling.sbatch
 #
 # MATRICES_TO_RUN (default all three) picks the matrices, STEPS (default
-# "acg triton profile") the parts to run.
+# "acg triton profile") the parts to run, PROGRAM (default cg_dist.py; or
+# cg_graph.py) the Triton solver, written to <np dir>/$TRITON_OUT (default
+# triton, or triton-graph for cg_graph.py).
 set -uo pipefail
 source "$SLURM_SUBMIT_DIR/mn5/env.sh"
 cd "$CODE"
@@ -25,6 +27,8 @@ GPUS=${GPUS:?set GPUS}
 ITERATIONS=${ITERATIONS:-10000}
 PROFILE_ITERATIONS=${PROFILE_ITERATIONS:-500}
 STEPS=" ${STEPS:-acg triton profile} "
+PROGRAM=${PROGRAM:-cg_dist.py}
+TRITON_OUT=${TRITON_OUT:-$([[ $PROGRAM == cg_graph.py ]] && echo triton-graph || echo triton)}
 NSYS_FLAGS="--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true"
 echo "job $SLURM_JOB_ID: $GPUS GPU(s) on $SLURM_JOB_NODELIST"
 
@@ -43,7 +47,7 @@ triton() {  # triton <iterations> [prefix...] -- [cg_dist args...]
   while [[ $1 != -- ]]; do prefix+=("$1"); shift; done; shift
   local source=("$MATRICES/$m/parts/$m-parts$GPUS")
   ((GPUS == 1)) && source=("$MATRICES/$m/$m.mtx" --partition slabs)
-  srun --ntasks="$GPUS" mn5/rank.sh "${prefix[@]}" python cg_dist.py \
+  srun --ntasks="$GPUS" mn5/rank.sh "${prefix[@]}" python "$PROGRAM" \
     "${source[@]}" --b "$MATRICES/$m/b.mtx" --tol 0 --maxiter "$iterations" "$@"
 }
 
@@ -62,9 +66,9 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   fi
 
   if [[ $STEPS == *" triton "* ]]; then
-    triton "$ITERATIONS" -- --acg-x "$out/acg-x.mtx" --out "$out/triton" \
-      > "$out/triton.log" 2>&1
-    echo "Triton exit $?: $(grep -h 'ranks=' "$out/triton.log")"
+    triton "$ITERATIONS" -- --acg-x "$out/acg-x.mtx" --out "$out/$TRITON_OUT" \
+      > "$out/$TRITON_OUT.log" 2>&1
+    echo "Triton ($PROGRAM) exit $?: $(grep -h 'ranks=' "$out/$TRITON_OUT.log")"
   fi
 
   [[ $STEPS == *" profile "* ]] || continue
