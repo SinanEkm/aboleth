@@ -3,7 +3,7 @@
 Every measurement made so far in `experiments/cg/`, with what each one shows.
 aCG's CUDA CG (`acg-cuda --solver acg`) is the baseline throughout. For the
 plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
-2026-11-30 (Bump_2911 added).
+2026-12-03 (section 6, profiles of both solvers, added).
 
 ## Summary
 
@@ -19,6 +19,11 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
   measured: Python and `torch.distributed` spend about 570 µs of CPU time per
   iteration, and the CPU waits for the GPU once per iteration, so that time
   adds directly to every iteration. The GPU work itself is not the problem.
+- **Profiles of both solvers confirm it, step by step** (section 6). On 4
+  GPUs (Bump) the GPU work per iteration is the same in both, about 470 µs,
+  and the Triton SpMV is 3% faster than cuSPARSE. aCG's CPU issues an
+  iteration in about 200 µs and then waits for the GPU; Triton's needs about
+  750 µs, so the GPUs wait for it.
 
 ## Setup
 
@@ -439,6 +444,117 @@ CUDA graph and replay it each iteration. That keeps the same operations on
 the GPU and cuts the CPU cost per iteration to one replay and the convergence
 test.
 
+## 6. Profiles: aCG and Triton step by step
+
+Both solvers on Bump_2911, 4 GPUs, 500 iterations (after their warmups),
+traced with Nsight Systems 2025.6.1
+(`/opt/nvidia/nsight-systems/2025.6.1/bin/nsys`, not on PATH).
+
+**How it was measured.**
+
+- **GPU time.** Both runs traced with the same settings
+  (`--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none`). Each kernel and
+  copy is matched to the host call that launched it, and labelled with the
+  CG step it belongs to, in launch order. The two solvers issue the same
+  steps in the same order (aCG's loop is `acgsolvercuda_solvempi` in
+  `acg/cgcuda.c`).
+- **Host time, aCG.** aCG has no NVTX ranges, so a step's host time is the
+  time from the end of the previous step's launch call to the end of this
+  step's.
+- **Host time, Triton.** From NVTX ranges (`cg_dist.py --nvtx`, which names
+  each step), in a second trace that records NVTX only. CUDA tracing adds a
+  cost to every CUDA call: it slowed Triton from 846 to 1307 µs per iteration
+  and aCG only from 495 to 550, because Triton makes more and slower calls.
+  The NVTX-only trace ran at 871 µs per iteration, close to the 862 µs of an
+  untraced run with `--nvtx` (836 µs without it; the ranges cost 3%, so they
+  are off unless asked for).
+
+**Per step, µs per iteration, mean over 500 iterations and the 4 GPUs:**
+
+| Step | GPU, aCG | GPU, Triton | Host, aCG | Host, Triton |
+|---|---|---|---|---|
+| Halo: pack | 4.0 | 4.2 | 8 | 26 |
+| Halo: send/receive (NCCL) | 45 | **191** | 28 | **201** |
+| SpMV, inner | 379 | **366** | 19 | 37 |
+| Halo: unpack (aCG) / wait (Triton) | 4.1 | — | 6 | 15 |
+| SpMV, outer | 15 | 16 | 16 | 43 |
+| dot p·t | 13 | 16 | 19 | 36 |
+| allreduce p·t (NCCL) | 23 | **197** | 21 | **73** |
+| copy rr → rr_prev | 2.6 | 2.5 | 15 | 19 |
+| r −= α t | 9.7 | 9.1 | 6 | 30 |
+| dot r·r | 12 | 10 | 19 | 35 |
+| allreduce r·r (NCCL) | 13 | **88** | 20 | **65** |
+| copy r·r to the host | 2.2 | 2.1 | 15 | 44 |
+| x += α p | 10 | 9.2 | 7 | 30 |
+| p = β p + r | 7.7 | 7.6 | 6 | 23 |
+| **Host: issue the iteration** | | | **≈200** | **≈750** |
+| **Host: wait for r·r** | | | 346 | 118 |
+
+(aCG's SpMV rows include cuSPARSE's small scaling kernel before each SpMV,
+and its dots include cuBLAS's second reduction kernel, as Triton's include
+its `reduce_kernel`. Triton's host steps sum to 795 µs; the other 76 µs of
+its 871 µs iteration is Python between the ranges. aCG's host times come
+from the CUDA-traced run, so if anything they are slightly high.)
+
+**What this shows.**
+
+1. **The GPU work is the same.** Triton's inner SpMV is 3% faster than
+   cuSPARSE's (366 vs 379 µs), the outer SpMV and the vector kernels are
+   within a microsecond or two, and both copies take the same time. Without
+   waiting, an iteration is about 470 µs of GPU work in both solvers.
+2. **The NCCL rows measure waiting, not communication.** Both solvers send
+   the same bytes with the same NCCL kernels. aCG's allreduces take 13–23 µs,
+   Triton's 88–197 µs, and its halo 191 µs against 45. An NCCL kernel starts
+   on each GPU as soon as that GPU reaches it and then spins until every rank
+   has launched its part, so its duration includes waiting for the slowest
+   rank's CPU. In aCG the CPUs are ahead of the GPUs and arrive together; in
+   Triton they are behind, by different amounts on each rank.
+3. **aCG's CPU runs ahead of its GPU.** It issues the whole iteration in
+   about 200 µs (a few microseconds per call, from C), then waits 346 µs for
+   the GPU. Its iteration time is GPU time.
+4. **Triton's CPU is the bottleneck.** It needs about 750 µs to issue work
+   the GPU finishes in about 470 µs. Its 118 µs wait at the end is mostly
+   waiting for the other ranks' CPUs to reach the allreduce. Where the 750 µs
+   goes, against aCG:
+   - **Halo send/receive: 201 µs against 28.** `dist.batch_isend_irecv`
+     records and waits on CUDA events and checks for stream capture around
+     every send and receive, then `wait()` adds more of the same; the trace
+     shows about 40 such calls before NCCL's one kernel launch.
+   - **The two allreduces: 138 µs against 41.** Each `dist.all_reduce` of one
+     number also creates and destroys a CUDA event.
+   - **Triton kernel launches: about 15–20 µs each, against about 6** for a
+     launch from C. Nine launches per iteration make about 150 µs.
+   - **The two torch copies: 63 µs against 30.**
+
+This is the same conclusion as section 5, now measured per step and against
+aCG directly: the kernels are as fast as aCG's, and the difference is the CPU
+cost of issuing them from Python and `torch.distributed`. The proposed CUDA
+graph (one replay per iteration, not yet approved or tested with NCCL) would
+remove almost all of the 750 µs, leaving the about 470 µs of GPU work against
+aCG's 495 µs iteration.
+
+**Reproduce.** Traces and aCG's log are in `~/matrices/Bump_2911/profile/`
+(`acg-np4.nsys-rep`, `triton-np4.nsys-rep`, `triton-np4-nvtxonly.nsys-rep`);
+they open in the Nsight Systems GUI. The scripts are in
+`experiments/cg/profiling/`: `iters.py` splits a trace into iterations and
+pairs each launch with its GPU work, `compare.py` prints the GPU and host
+columns above, and `nvtx_only.py` the Triton host column. The traces were
+taken with:
+
+```bash
+NSYS=/opt/nvidia/nsight-systems/2025.6.1/bin/nsys
+# Triton: --trace=cuda,nvtx,osrt for the GPU columns, --trace=nvtx for the host column
+$NSYS profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none -o triton-np4 \
+  ../../.venv/bin/torchrun --standalone --nproc-per-node 4 cg_dist.py \
+  ~/matrices/Bump_2911/parts/Bump_2911-parts4 \
+  --b ~/matrices/Bump_2911/Bump_2911-fixed-10000/b.mtx --tol 0 --maxiter 500 --nvtx
+# aCG: the mpirun command from HANDOFF.md, with --max-iterations 500 --residual-rtol 0
+$NSYS profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none -o acg-np4 mpirun -np 4 ...
+$NSYS export -t sqlite -o acg-np4.sqlite acg-np4.nsys-rep   # likewise for the others
+python profiling/compare.py acg-np4.sqlite triton-np4.sqlite
+python profiling/nvtx_only.py triton-np4-nvtxonly.sqlite
+```
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -454,6 +570,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | Partitions | `~/matrices/<m>/parts/<m>-parts{2,4}.mtx`, pieces and `meta.json` in `<m>-parts{2,4}/` |
 | aCG, several GPUs | `~/matrices/<m>/acg-mgpu/np{2,4}-nccl[-tol*].log`, x in `x-np*.mtx` |
 | Triton, several GPUs | `~/matrices/<m>/triton-mgpu/np{2,4}-{fixed,tol*}/` (`result.json`, `history.npy`, `x.npy`) and `.log`; Bump's SpMV-configuration reruns in `np4-fixed-cfg-*/` |
+| Profiles (section 6) | `~/matrices/Bump_2911/profile/` (Nsight Systems traces of both solvers, aCG's log) |
 
 Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
 `torchrun --standalone --nproc-per-node N cg_dist.py <parts dir> --b <b.mtx> …`;
