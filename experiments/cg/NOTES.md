@@ -106,3 +106,35 @@ For Triton, the headers already declare C entry points for the device API
 code with `__clang_llvm_bitcode_lib__`: NCCL is set up to be built as an
 LLVM bitcode library, the form Triton links. This wheel ships no such
 bitcode file, so we would build one from the headers.
+
+## Can the Triton CG communicate from the GPU through NCCL's device API? (2026-12-03)
+
+Yes: `cg_gin.py`, results in `RESULTS.md` section 9.
+
+- **Bridge** (`gin/`): seven C wrappers around the device API
+  (`nccl_triton.cu`: LSA pointers, LSA flag raise and wait, GIN put with
+  signal, signal wait, flush), compiled by clang to LLVM bitcode for
+  sm_80 and sm_90 and linked into Triton kernels through `extern_libs`.
+  Triton runs an extern call on every thread, so each wrapper acts from
+  thread 0 between `__syncthreads()`. Setup (communicator, symmetric
+  windows, device communicator) is a small host library, `nccl_host.cu`,
+  loaded with ctypes.
+- **Build gotchas**: clang needs CUDA 12 headers (CUDA 13 dropped
+  `texture_fetch_functions.h`, which clang's wrapper includes);
+  `-std=gnu++17` for `typeof` in NCCL's headers; clang has no `__stwt`, so
+  `nccl_triton.cu` defines one; and `-fgpu-flush-denormals-to-zero`,
+  because Triton refuses to link bitcode whose `nvvm-reflect-ftz` differs
+  from its own (1).
+- **Signals count, they do not identify the sender.** A wait for "signal
+  ≥ n" is satisfied by any put to that signal. In a butterfly reduction a
+  later round's partner can send before an earlier round's, so one signal
+  for all rounds gave wrong sums once two rounds crossed nodes (16 GPUs at
+  4 per node). Each round needs its own signal (or flag).
+- **No flushes needed when buffers alternate.** The two reductions of an
+  iteration use two channels in turn; a rank can rewrite one only after
+  every rank has contributed to the other, so every reader is done with it.
+- **Result**: on 2 and 4 A100s it matches aCG (6% faster to 3% slower); on
+  MareNostrum 5 it is the fastest Triton variant from 4 GPUs on and beats
+  aCG on Serena at 32 GPUs, but the butterfly reductions (three of five
+  rounds across nodes, about 18 µs each) take half of the 32-GPU
+  iteration.

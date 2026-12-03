@@ -17,8 +17,8 @@
 #
 # MATRICES_TO_RUN (default all three) picks the matrices, STEPS (default
 # "acg triton profile") the parts to run, PROGRAM (default cg_dist.py; or
-# cg_graph.py) the Triton solver, written to <np dir>/$TRITON_OUT (default
-# triton, or triton-graph for cg_graph.py).
+# cg_graph.py, cg_gin.py) the Triton solver, written to <np dir>/$TRITON_OUT
+# (default triton, triton-graph, triton-gin).
 set -uo pipefail
 source "$SLURM_SUBMIT_DIR/mn5/env.sh"
 cd "$CODE"
@@ -28,7 +28,8 @@ ITERATIONS=${ITERATIONS:-10000}
 PROFILE_ITERATIONS=${PROFILE_ITERATIONS:-500}
 STEPS=" ${STEPS:-acg triton profile} "
 PROGRAM=${PROGRAM:-cg_dist.py}
-TRITON_OUT=${TRITON_OUT:-$([[ $PROGRAM == cg_graph.py ]] && echo triton-graph || echo triton)}
+# cg_dist.py -> triton, cg_graph.py -> triton-graph, cg_gin.py -> triton-gin
+TRITON_OUT=${TRITON_OUT:-triton$(p=${PROGRAM%.py}; [[ $p == cg_dist ]] || echo "-${p#cg_}")}
 NSYS_FLAGS="--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true"
 echo "job $SLURM_JOB_ID: $GPUS GPU(s) on $SLURM_JOB_NODELIST"
 
