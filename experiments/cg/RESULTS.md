@@ -3,7 +3,7 @@
 Every measurement made so far in `experiments/cg/`, with what each one shows.
 aCG's CUDA CG (`acg-cuda --solver acg`) is the baseline throughout. For the
 plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
-2026-12-03 (section 7, scaling to 32 GPUs on MareNostrum 5, added).
+2026-12-03 (section 8, the CUDA-graph variant, added).
 
 ## Summary
 
@@ -32,6 +32,13 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
   slower beyond, so on 32 GPUs it is 3.9–5.0× slower than aCG. The cause is
   the same CPU cost, which grows with the number of halo neighbours, and
   every rank waits for the slowest CPU at each allreduce.
+- **Replaying each iteration as one CUDA graph removes most of that cost**
+  (section 8). `cg_graph.py` gives bit for bit the same results as the
+  eager solver, and its CPU time per iteration falls from about 750 µs to
+  20 µs. On MareNostrum 5 it scales like aCG: 3.8× (Serena), 6.3× (Bump)
+  and 11.4× (Queen) on 32 GPUs, and at every GPU count it is between 2%
+  faster and 20% slower than aCG (the eager version was 1.2–5.0× slower on
+  several GPUs).
 
 ## Setup
 
@@ -754,6 +761,96 @@ profile breakdown; also writes `scaling.json`) and `profiling/compare.py`
 and `nvtx_only.py` (per step). The `acc_debug` queue takes one job per user
 at a time, so the GPU counts ran one after another.
 
+## 8. The CUDA-graph variant (`cg_graph.py`)
+
+Sections 5–7 trace the gap to aCG to the CPU time spent issuing each
+iteration's operations from Python and `torch.distributed`. `cg_graph.py`
+is the same solver with that cost removed: one iteration's GPU work is
+captured once into a CUDA graph, and each iteration is a single replay.
+
+**What changed, and what did not.** The kernels, the NCCL operations
+(halo through `batch_isend_irecv`, two allreduces through
+`dist.all_reduce`), their order and their arguments are `cg_dist.py`'s.
+Inside the graph the iteration starts by recording "p ready" (the halo's
+stream waits on it, as before), and the copy of r·r to the host joins back
+into the main stream at the end, because a capture must end with every
+forked stream joined. The host still reads r·r after every iteration and
+stops as aCG does, so iteration counts are unchanged. The capture (about
+1 ms, once per solve) is inside the timed solve.
+
+**Correctness.** With the same SpMV configurations, `cg_graph.py` gives
+bit for bit the same x and r·r history as `cg_dist.py`: checked by
+`test_cg_graph.py` on 1 rank (in process, converged and fixed runs), 2 and
+4 ranks (slabs) and 4 ranks with scattered rows, and on Bump with 4 A100s
+for 2,000 iterations. In the runs below each program tunes its own SpMV
+configurations, which changes the order of some additions, so x differs
+from the eager runs' by rounding; against aCG it differs by 8.7e-5 to
+2.8e-3 on Bump and Queen and 3e-6 to 1.1e-5 on Serena, as the eager
+solver's did.
+
+### Time per iteration, 4 A100s (10,000 iterations)
+
+| Matrix | GPUs | aCG µs/iter | Triton eager | Triton graph | graph / aCG |
+|---|---|---|---|---|---|
+| Serena | 2 | 478.0 | 730.2 | 516.4 | 1.08 |
+| Serena | 4 | 294.3 | 745.9 | 335.5 | 1.14 |
+| Bump | 2 | 904.2 | 1055.6 | 885.1 | 0.98 |
+| Bump | 4 | 494.5 | 846.2 | 531.2 | 1.07 |
+| Queen | 2 | 2020 | 2151 | 2057.1 | 1.02 |
+| Queen | 4 | 1055 | 1365 | 1088.7 | 1.03 |
+
+### Time per iteration, MareNostrum 5 H100s (10,000 iterations)
+
+| Matrix | GPUs | aCG µs/iter | Triton eager | Triton graph | graph / aCG | aCG speedup | graph speedup |
+|---|---|---|---|---|---|---|---|
+| Serena | 1 | 644.4 | 660.4 | 655.1 | 1.02 | 1.00 | 1.00 |
+| Serena | 4 | 205.2 | 407.6 | 237.6 | 1.16 | 3.14 | 2.76 |
+| Serena | 16 | 166.8 | 659.3 | 185.8 | 1.11 | 3.86 | 3.53 |
+| Serena | 32 | 169.1 | 843.7 | 174.7 | 1.03 | 3.81 | 3.75 |
+| Bump | 1 | 1326.3 | 1306.4 | 1306.0 | 0.98 | 1.00 | 1.00 |
+| Bump | 4 | 357.8 | 539.7 | 383.8 | 1.07 | 3.71 | 3.40 |
+| Bump | 16 | 200.6 | 683.8 | 226.7 | 1.13 | 6.61 | 5.76 |
+| Bump | 32 | 179.6 | 881.1 | 207.7 | 1.16 | 7.39 | 6.29 |
+| Queen | 1 | 3055.2 | 3052.3 | 3050.1 | 1.00 | 1.00 | 1.00 |
+| Queen | 4 | 791.3 | 935.0 | 811.1 | 1.03 | 3.86 | 3.76 |
+| Queen | 16 | 291.3 | 704.0 | 345.3 | 1.19 | 10.49 | 8.83 |
+| Queen | 32 | 223.8 | 863.8 | 268.6 | 1.20 | 13.65 | 11.36 |
+
+**Host time per iteration** (Bump, 4 A100s, 2,000 iterations, NVTX-only
+trace): the replay takes the CPU **20.5 µs**, against about 750 µs to issue
+the eager iteration (section 6); the CPU then waits 498 µs for the GPU. The
+capture takes 0.9 ms once.
+
+**What this shows.**
+
+1. **The host cost was the whole difference on one node.** With it gone,
+   Triton is between 2% faster (Bump, 2 A100s) and 14% slower than aCG on
+   2 and 4 A100s, and 3–16% slower on 4 H100s, from 1.06–2.5× slower
+   before.
+2. **The graph variant scales like aCG across nodes.** On 32 GPUs it is
+   3.2–4.8× faster than the eager version and 3–20% slower than aCG; its
+   speedups (3.8×, 6.3×, 11.4×) follow aCG's (3.8×, 7.4×, 13.7×). Replaying
+   the graph removes the per-neighbour cost of the halo, and with every CPU
+   spending only a replay per iteration, no rank's CPU holds the others back
+   at the allreduces.
+3. **What remains, 5–55 µs per iteration, is not yet measured at scale.**
+   On one node the replay itself (about 20 µs) is the likely part: the next
+   iteration can be launched only after the host has read r·r, so the
+   replay does not overlap with GPU work, while aCG issues each kernel as
+   earlier ones run. Profiling the graph variant on 16 and 32 GPUs (with
+   Nsight Systems' graph-node tracing) would show the rest.
+
+The NCCL operations are still issued from the CPU, now once per graph
+replay. GPU-initiated communication through NCCL's device API, which the
+test in `nccl_device/` shows works on both machines (`NOTES.md`), is the
+next step that removes the CPU from communication entirely.
+
+**Reproduce.** Locally: `torchrun --standalone --nproc-per-node N
+cg_graph.py <parts dir> --b <b.mtx> --tol 0 --maxiter 10000 --acg-x <aCG
+x> --out <dir>` (outputs `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/`
+and `.log`). On MareNostrum 5: `sbatch ... --export=ALL,GPUS=N,STEPS=triton,PROGRAM=cg_graph.py
+mn5/scaling.sbatch`, which writes `<m>/np<N>/triton-graph/`.
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -770,6 +867,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | aCG, several GPUs | `~/matrices/<m>/acg-mgpu/np{2,4}-nccl[-tol*].log`, x in `x-np*.mtx` |
 | Triton, several GPUs | `~/matrices/<m>/triton-mgpu/np{2,4}-{fixed,tol*}/` (`result.json`, `history.npy`, `x.npy`) and `.log`; Bump's SpMV-configuration reruns in `np4-fixed-cfg-*/` |
 | Profiles (section 6) | `~/matrices/Bump_2911/profile/` (Nsight Systems traces of both solvers, aCG's log) |
+| CUDA-graph variant (section 8) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/` and `.log`; MareNostrum 5: `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/triton-graph/` and `triton-graph.log` |
 | MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |
 
 Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
