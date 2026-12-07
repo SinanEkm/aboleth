@@ -10,10 +10,11 @@
 
 #include <cuda/atomic>
 #include <cstdint>
+#include <cstring>
 
-#if defined(__clang__)
-// nvcc's write-through store, which clang's CUDA headers lack; NCCL's GIN
-// proxy path uses it to post descriptors.
+#if defined(__clang__) && __clang_major__ < 21
+// Older clang CUDA headers lack nvcc's write-through store; NCCL's GIN proxy
+// path uses it to post descriptors. Clang 21+ provides __stwt directly.
 __device__ inline void __stwt(uint4* p, uint4 v) {
   asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
                :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
@@ -57,6 +58,7 @@ NT_EXPORT int32_t nt_lsa_signal(uint64_t flag, uint64_t value) {
         *reinterpret_cast<uint64_t*>(flag));
     f.store(value, cuda::memory_order_release);
   }
+  __syncthreads();
   return 0;
 }
 
@@ -82,11 +84,37 @@ NT_EXPORT int32_t nt_gin_put_signal(uint64_t comm, int32_t peer,
                                     uint64_t bytes, int32_t signal) {
   __syncthreads();
   if (threadIdx.x == 0) {
+    // Ensure all prior stores into the source window are visible to the NIC
+    // before ringing the doorbell (NCCL's GDAKI default skips the sys fence).
+    __threadfence_system();
     ncclGin gin(dev(comm), 0);
     gin.put(ncclTeamWorld(dev(comm)), peer, window(dst_window), dst_offset,
             window(src_window), src_offset, bytes,
             ncclGin_SignalInc{static_cast<ncclGinSignal_t>(signal)});
   }
+  __syncthreads();
+  return 0;
+}
+
+// Put an inline 64-bit float (`value`) directly into (dst_window, dst_offset)
+// on world rank `peer` over GIN without a source DMA read, then increment
+// signal `signal` there. Returns 0.
+NT_EXPORT int32_t nt_gin_put_value_signal(uint64_t comm, int32_t peer,
+                                          uint64_t dst_window,
+                                          uint64_t dst_offset, double value,
+                                          int32_t signal) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    // Pass raw IEEE-754 bits as uint64_t: NCCL's proxy inline path shifts/casts
+    // the value as an integer, which would corrupt a floating-point type.
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    ncclGin gin(dev(comm), 0);
+    gin.putValue(ncclTeamWorld(dev(comm)), peer, window(dst_window), dst_offset,
+                 bits,
+                 ncclGin_SignalInc{static_cast<ncclGinSignal_t>(signal)});
+  }
+  __syncthreads();
   return 0;
 }
 

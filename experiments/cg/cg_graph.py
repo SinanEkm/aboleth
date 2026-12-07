@@ -25,10 +25,17 @@ import math
 import sys
 
 import torch
+import triton
+import triton.language as tl
 
 import acg_kernels
 import cg_dist
 from cg_dist import Halo, Spmv, allreduce, nvtx
+
+
+@triton.jit
+def _tick_kernel(counter):
+    tl.store(counter, tl.load(counter) + 1)
 
 
 def solve(spmv: Spmv, b, tol, maxiter):
@@ -37,7 +44,7 @@ def solve(spmv: Spmv, b, tol, maxiter):
     part = spmv.part
     owned = part.owned
     device = b.device
-    grid = acg_kernels.vector_grid(device)
+    grid = acg_kernels.vector_grid(device, owned)
     x = torch.zeros(owned, dtype=torch.float64, device=device)
     r = torch.empty_like(x)
     pg = torch.zeros(owned + part.ghosts, dtype=torch.float64, device=device)
@@ -46,7 +53,9 @@ def solve(spmv: Spmv, b, tol, maxiter):
     partials = torch.empty(grid[0], dtype=torch.float64, device=device)
     bnrm2sqr, rnrm2sqr, rnrm2sqr_prev, pdott = torch.zeros(
         4, 1, dtype=torch.float64, device=device)
+    done_dev = torch.zeros(1, dtype=torch.int64, device=device)
     host_rnrm2sqr = torch.empty(1, dtype=torch.float64, pin_memory=True)
+    host_done = torch.zeros(1, dtype=torch.int64, pin_memory=True)
     copystream = torch.cuda.Stream(device)
     copied = torch.cuda.Event()
     received = torch.cuda.Event()
@@ -60,8 +69,10 @@ def solve(spmv: Spmv, b, tol, maxiter):
     acg_kernels.dot(r, r, rnrm2sqr, partials, grid)
     history = [allreduce(rnrm2sqr).item()]
     threshold = tol * math.sqrt(history[0])
-    if math.sqrt(history[0]) < threshold:
-        return x, 0, torch.tensor(history)
+    if history[0] == 0.0 or math.sqrt(history[0]) < threshold:
+        return x, 0, torch.tensor(history, dtype=torch.float64)
+    if maxiter <= 0:
+        return x, 0, torch.tensor(history, dtype=torch.float64)
 
     def iteration():
         stream = torch.cuda.current_stream()
@@ -74,14 +85,20 @@ def solve(spmv: Spmv, b, tol, maxiter):
         acg_kernels.daxpy_minus_alpha(rnrm2sqr, pdott, t, r, grid)
         acg_kernels.dot(r, r, rnrm2sqr, partials, grid)
         allreduce(rnrm2sqr)
+        _tick_kernel[(1,)](done_dev)
         copied.record(stream)
         copystream.wait_event(copied)
         with torch.cuda.stream(copystream):
             host_rnrm2sqr.copy_(rnrm2sqr, non_blocking=True)
+            host_done.copy_(done_dev, non_blocking=True)
             received.record(copystream)
         acg_kernels.daxpy_alpha(rnrm2sqr_prev, pdott, p, x, grid)
         acg_kernels.daypx_beta(rnrm2sqr, rnrm2sqr_prev, p, r, grid)
         stream.wait_event(received)
+
+    # Compile _tick_kernel eagerly before entering graph capture.
+    _tick_kernel[(1,)](done_dev)
+    done_dev.zero_()
 
     # The NCCL watchdog thread queries events while we capture, so only this
     # thread's calls may end the capture ("thread_local").
@@ -91,17 +108,23 @@ def solve(spmv: Spmv, b, tol, maxiter):
         with torch.cuda.graph(graph, capture_error_mode="thread_local"):
             iteration()
     stream = torch.cuda.current_stream()
+    done_view = host_done.numpy()
 
     k = 0
     while k < maxiter:
         with nvtx("replay"):
             graph.replay()
+        target = k + 1
         with nvtx("wait for r.r"):
-            stream.synchronize()
+            # Wake as soon as copystream delivers r.r, while daxpy_alpha and
+            # daypx_beta still run on `stream`.
+            while int(done_view[0]) < target:
+                pass
         k += 1
         history.append(host_rnrm2sqr.item())
         if math.sqrt(history[-1]) < threshold:
             break
+    stream.synchronize()
     return x, k, torch.tensor(history, dtype=torch.float64)
 
 

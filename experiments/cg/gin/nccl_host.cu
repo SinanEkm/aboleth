@@ -100,9 +100,32 @@ int nt_dev_comm(uint64_t comm, int gin_signals, uint64_t* device) {
   return 0;
 }
 
+int nt_window_destroy(uint64_t comm, uint64_t ptr, uint64_t window) {
+  NCCL_TRY(ncclCommWindowDeregister((ncclComm_t)comm, (ncclWindow_t)window));
+  NCCL_TRY(ncclMemFree((void*)ptr));
+  return 0;
+}
+
+int nt_dev_comm_destroy(uint64_t comm, uint64_t device) {
+  ncclDevComm dev;
+  CUDA_TRY(cudaMemcpy(&dev, (void*)device, sizeof(dev), cudaMemcpyDeviceToHost));
+  CUDA_TRY(cudaFree((void*)device));
+  NCCL_TRY(ncclDevCommDestroy((ncclComm_t)comm, &dev));
+  return 0;
+}
+
 int nt_destroy(uint64_t comm) {
   NCCL_TRY(ncclCommDestroy((ncclComm_t)comm));
   return 0;
+}
+
+// Spin on a host-pinned 64-bit flag until it reaches at least `target`
+// (acquire). Used by the graph loop to read r.r as soon as copystream writes
+// it, while trailing vector updates still run on the GPU.
+void nt_wait_host_flag(uint64_t flag_addr, uint64_t target) {
+  auto* p = reinterpret_cast<volatile uint64_t*>(flag_addr);
+  while (__atomic_load_n(p, __ATOMIC_ACQUIRE) < target) {
+  }
 }
 
 }  // extern "C"

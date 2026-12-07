@@ -30,6 +30,8 @@ class CsrMatrix:
         return self.col.numel()
 
     def max_row_length(self) -> int:
+        if self.rows == 0:
+            return 0
         return int((self.row_ptr[1:] - self.row_ptr[:-1]).max().item())
 
     def to_torch(self) -> torch.Tensor:

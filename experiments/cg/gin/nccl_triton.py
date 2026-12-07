@@ -33,8 +33,38 @@ def host():
     global _host
     if _host is None:
         _host = ctypes.CDLL(str(HERE / "libnccl_triton_host.so"))
+        u64 = ctypes.c_uint64
+        u64p = ctypes.POINTER(ctypes.c_uint64)
+        i32 = ctypes.c_int
+        i32p = ctypes.POINTER(ctypes.c_int)
+        _host.nt_error.argtypes = [i32]
         _host.nt_error.restype = ctypes.c_char_p
+        _host.nt_unique_id.argtypes = [ctypes.c_char_p]
+        _host.nt_unique_id.restype = i32
+        _host.nt_init.argtypes = [ctypes.c_char_p, i32, i32, u64p]
+        _host.nt_init.restype = i32
+        _host.nt_properties.argtypes = [u64, i32p, i32p, i32p]
+        _host.nt_properties.restype = i32
+        _host.nt_lsa_team.argtypes = [u64, i32p, i32p, i32p]
+        _host.nt_lsa_team.restype = i32
+        _host.nt_window.argtypes = [u64, ctypes.c_size_t, u64p, u64p]
+        _host.nt_window.restype = i32
+        _host.nt_window_destroy.argtypes = [u64, u64, u64]
+        _host.nt_window_destroy.restype = i32
+        _host.nt_dev_comm.argtypes = [u64, i32, u64p]
+        _host.nt_dev_comm.restype = i32
+        _host.nt_dev_comm_destroy.argtypes = [u64, u64]
+        _host.nt_dev_comm_destroy.restype = i32
+        _host.nt_destroy.argtypes = [u64]
+        _host.nt_destroy.restype = i32
+        _host.nt_wait_host_flag.argtypes = [u64, u64]
+        _host.nt_wait_host_flag.restype = None
     return _host
+
+
+def wait_host_flag(flag_tensor: torch.Tensor, target: int) -> None:
+    """Spin on a host-pinned int64/uint64 scalar tensor until >= `target`."""
+    host().nt_wait_host_flag(flag_tensor.data_ptr(), target)
 
 
 def check(code):
@@ -102,29 +132,67 @@ class Comm:
         # For each world rank: its rank in this rank's LSA team, or -1.
         self.lsa_of = np.array(lsa_of, dtype=np.int32)
         self.dev_comm = None
+        self._windows: list[Window] = []
+        self._closed = False
+        if not self.device_api:
+            self.close()
+            raise RuntimeError(
+                f"rank {self.rank}: NCCL communicator does not support the "
+                "device API")
 
     def window(self, count, dtype=torch.float64) -> Window:
         """A zeroed symmetric window of `count` elements (collective)."""
         itemsize = torch.empty(0, dtype=dtype).element_size()
-        nbytes = -(-count * itemsize // 4096) * 4096
+        nbytes = max(4096, -(-count * itemsize // 4096) * 4096)
         address, handle = ctypes.c_uint64(), ctypes.c_uint64()
-        check(host().nt_window(ctypes.c_uint64(self.handle),
-                               ctypes.c_size_t(nbytes), ctypes.byref(address),
+        check(host().nt_window(self.handle, nbytes, ctypes.byref(address),
                                ctypes.byref(handle)))
         typestr = {torch.float64: "<f8", torch.int64: "<i8",
                    torch.uint64: "<u8", torch.int32: "<i4"}[dtype]
         tensor = torch.as_tensor(_CudaArray(address.value, count, typestr),
                                  device=self.device)
-        return Window(tensor, handle.value, address.value)
+        win = Window(tensor, handle.value, address.value)
+        self._windows.append(win)
+        return win
 
     def create_dev_comm(self, gin_signals):
         """The device communicator, with `gin_signals` GIN signals (0 for
         none); collective. Its device address is `self.dev_comm`."""
+        if gin_signals > 0 and self.gin_type == GIN_NONE:
+            raise RuntimeError(
+                f"rank {self.rank}: requested {gin_signals} GIN signal(s) "
+                "but NCCL reports GIN_NONE")
+        if self.dev_comm is not None:
+            check(host().nt_dev_comm_destroy(self.handle, self.dev_comm))
+            self.dev_comm = None
         device = ctypes.c_uint64()
-        check(host().nt_dev_comm(ctypes.c_uint64(self.handle), gin_signals,
+        check(host().nt_dev_comm(self.handle, gin_signals,
                                  ctypes.byref(device)))
         self.dev_comm = device.value
         return self.dev_comm
+
+    def close(self):
+        """Destroy the device communicator, windows and NCCL communicator
+        (collective; safe to call more than once)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self.dev_comm is not None:
+            check(host().nt_dev_comm_destroy(self.handle, self.dev_comm))
+            self.dev_comm = None
+        while self._windows:
+            win = self._windows.pop()
+            check(host().nt_window_destroy(self.handle, win.address,
+                                           win.handle))
+        if self.handle:
+            check(host().nt_destroy(self.handle))
+            self.handle = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 # Device functions (see nccl_triton.cu).
@@ -178,6 +246,17 @@ def gin_put_signal(comm, peer, dst_window, dst_offset, src_window, src_offset,
                   nbytes, signal],
                  (tl.int64, tl.int32, tl.int64, tl.int64, tl.int64,
                   tl.int64, tl.int64, tl.int32), tl.int32, _semantic)
+
+
+@tl.core.extern
+def gin_put_value_signal(comm, peer, dst_window, dst_offset, value, signal,
+                         _semantic=None):
+    """Put an inline float64 `value` to world rank `peer` over GIN (no source
+    HBM DMA read) and increment its signal `signal`."""
+    return _call("nt_gin_put_value_signal",
+                 [comm, peer, dst_window, dst_offset, value, signal],
+                 (tl.int64, tl.int32, tl.int64, tl.int64, tl.float64,
+                  tl.int32), tl.int32, _semantic)
 
 
 @tl.core.extern

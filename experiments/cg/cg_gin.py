@@ -16,18 +16,19 @@ communicate themselves (gin/nccl_triton.py):
              that increments the neighbour's signal. Before the outer SpMV a
              one-program kernel waits for every neighbour.
   reduction: after the dot product, a one-program kernel combines the
-             ranks' values. With a power of two of ranks, as a butterfly:
-             in round j the running sum goes to rank ^ 2**j (LSA store and
-             flag, or GIN put and signal) and the partner's is added; the
-             partners add the same two numbers, so every rank ends with the
-             same bits, in log2(ranks) rounds. Otherwise every rank sends
-             its value to every other rank and each sums them in rank
-             order. The two reductions of an iteration use two channels
-             (slots, flags, signal and counter each), alternating: a rank
-             can write the next value of a channel only after every rank
-             has contributed to the other one, and so has read this one.
-             The same argument lets GIN sources be rewritten without a
-             flush.
+             ranks' values. Across nodes with uniform LSA teams and a power
+             of two of nodes, a hierarchical reduction gathers within each
+             node over NVLink to local rank 0, runs a power-of-two butterfly
+             between node leaders using inline GIN puts (putValue, no HBM DMA
+             read), and broadcasts back over NVLink. On a single node (or 1
+             GPU per node) with a power of two of ranks, a flat butterfly is
+             used; otherwise every rank sends to every other and sums in rank
+             order. In all cases every rank gets the exact same bits. The two
+             reductions of an iteration use two channels (slots, flags,
+             signals and counter each), alternating: a rank can write the
+             next value of a channel only after every rank has contributed to
+             the other one, and so has read this one. Inline puts also have
+             no source buffer to flush.
 
 The order of the additions in the reductions differs from NCCL's ring
 allreduce, so on several ranks the results equal cg_dist's and cg_graph's
@@ -127,8 +128,8 @@ def allreduce_all_kernel(comm, win, rank, size, counters, lsa_of, value,
                 nt.lsa_signal(nt.lsa_pointer(win, FLAGS + rank * 8, lsa),
                               epoch)
             else:
-                nt.gin_put_signal(comm, q, win, SLOTS + rank * 8, win,
-                                  SLOTS + rank * 8, 8, SIGNAL)
+                nt.gin_put_value_signal(comm, q, win, SLOTS + rank * 8, v,
+                                        SIGNAL)
     for q in range(size):
         if q != rank:
             if tl.load(lsa_of + q) >= 0:
@@ -166,14 +167,76 @@ def allreduce_butterfly_kernel(comm, win, rank, counters, lsa_of, value,
             nt.lsa_signal(nt.lsa_pointer(win, FLAGS + j * 8, lsa), tag)
             nt.lsa_wait(nt.local_pointer(win, FLAGS + j * 8), tag)
         else:
-            # The source is this round's own slot, past the receive slots,
-            # so a later round does not overwrite what the NIC still reads.
-            tl.store(slots + ROUNDS + j, v)
-            nt.gin_put_signal(comm, partner, win, SLOTS + j * 8, win,
-                              SLOTS + (ROUNDS + j) * 8, 8, SIGNALS + j)
+            nt.gin_put_value_signal(comm, partner, win, SLOTS + j * 8, v,
+                                    SIGNALS + j)
             nt.gin_wait(comm, SIGNALS + j, use)
         v = v + tl.load(slots + j, volatile=True)
     tl.store(value, v)
+
+
+@triton.jit
+def allreduce_hierarchical_kernel(comm, win, node_id, lsa_rank, counters,
+                                  value, CHANNEL: tl.constexpr,
+                                  SIGNALS: tl.constexpr, SLOTS: tl.constexpr,
+                                  FLAGS: tl.constexpr,
+                                  LSA_SIZE: tl.constexpr,
+                                  NODE_ROUNDS: tl.constexpr):
+    """Hierarchical allreduce for uniform multi-node LSA teams with a power
+    of two of nodes: LSA gather to local rank 0, inline GIN butterfly among
+    node leaders (1 NIC stream per node), then LSA broadcast back."""
+    use = tl.load(counters + CHANNEL) + 1
+    tl.store(counters + CHANNEL, use)
+    v = tl.load(value)
+    slots = nt.local_pointer(win, SLOTS).to(tl.pointer_type(tl.float64))
+    if lsa_rank != 0:
+        dst = nt.lsa_pointer(win, SLOTS + lsa_rank * 8, 0)
+        tl.store(dst.to(tl.pointer_type(tl.float64)), v)
+        nt.lsa_signal(nt.lsa_pointer(win, FLAGS + lsa_rank * 8, 0), use)
+        nt.lsa_wait(nt.local_pointer(win, FLAGS), use)
+        v = tl.load(slots, volatile=True)
+    else:
+        for local in tl.static_range(1, LSA_SIZE):
+            nt.lsa_wait(nt.local_pointer(win, FLAGS + local * 8), use)
+            v = v + tl.load(slots + local, volatile=True)
+        for j in tl.static_range(NODE_ROUNDS):
+            partner = (node_id ^ (1 << j)) * LSA_SIZE
+            nt.gin_put_value_signal(comm, partner, win,
+                                    SLOTS + (LSA_SIZE + j) * 8, v,
+                                    SIGNALS + j)
+            nt.gin_wait(comm, SIGNALS + j, use)
+            v = v + tl.load(slots + LSA_SIZE + j, volatile=True)
+        for local in tl.static_range(1, LSA_SIZE):
+            dst = nt.lsa_pointer(win, SLOTS, local)
+            tl.store(dst.to(tl.pointer_type(tl.float64)), v)
+            nt.lsa_signal(nt.lsa_pointer(win, FLAGS, local), use)
+    tl.store(value, v)
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _hierarchical_layout(comm: nt.Comm):
+    """Return (node_id, lsa_size, node_rounds) if ranks form uniform
+    contiguous LSA teams across a power-of-two number of nodes (> 1), else
+    None."""
+    lsa_size = comm.lsa_size
+    size = comm.size
+    if lsa_size <= 1 or size <= lsa_size or size % lsa_size != 0:
+        return None
+    nodes = size // lsa_size
+    if not _is_power_of_two(nodes):
+        return None
+    base = (comm.rank // lsa_size) * lsa_size
+    expected = np.full(size, -1, dtype=np.int32)
+    expected[base:base + lsa_size] = np.arange(lsa_size, dtype=np.int32)
+    local_ok = bool(comm.lsa_rank == comm.rank % lsa_size
+                    and np.array_equal(comm.lsa_of, expected))
+    all_ok = [None] * size
+    dist.all_gather_object(all_ok, local_ok)
+    if not all(all_ok):
+        return None
+    return comm.rank // lsa_size, lsa_size, nodes.bit_length() - 1
 
 
 class Exchange:
@@ -182,11 +245,11 @@ class Exchange:
     Window (float64 elements; every region as large as the largest rank's):
     [p: owned + ghosts][send area][channel A slots: size][channel B slots:
     size][flags: halo, A, B, size each]. Created once per partition and
-    kept, so flags and counters keep counting across solves.
+    kept, so flags and counters keep counting across solves; call `close()`
+    (or `close_exchanges()`) before destroying the process group.
     """
 
     def __init__(self, part, device):
-        self.part = part
         self.comm = comm = nt.Comm(device)
         rank, size = comm.rank, comm.size
         h = part.halo
@@ -219,12 +282,17 @@ class Exchange:
                                   device=device)
         self.remote_neighbours = sum(1 for t in table if t[1] < 0)
         self.remote_ranks = int((comm.lsa_of < 0).sum())
-        # The butterfly needs a power of two of ranks; its round j partner
-        # is rank ^ 2**j.
-        self.rounds = size.bit_length() - 1 if size & (size - 1) == 0 else None
-        # GIN signals: 0 for the halo, then for each channel one per round
-        # (butterfly) or one in all (all-to-all).
-        per_channel = self.rounds or 1
+        self.hier = _hierarchical_layout(comm)
+        if self.hier is not None:
+            self.rounds = None
+            per_channel = self.hier[2]  # node_rounds GIN signals per channel
+        elif _is_power_of_two(size):
+            self.rounds = size.bit_length() - 1
+            per_channel = self.rounds or 1
+        else:
+            self.rounds = None
+            per_channel = 1
+        # GIN signals: 0 for the halo, then per_channel per reduction channel.
         self.signals = {CHANNEL_A: 1, CHANNEL_B: 1 + per_channel}
         self.send_index = torch.from_numpy(h.send_index).to(device)
         self.lsa_of = torch.tensor(comm.lsa_of, device=device)
@@ -232,6 +300,9 @@ class Exchange:
         comm.create_dev_comm(
             gin_signals=1 + 2 * per_channel if self.remote_ranks else 0)
         self.libs = nt.extern_libs(device)
+
+    def close(self):
+        self.comm.close()
 
     def halo_send(self):
         if self.neighbours:
@@ -250,7 +321,15 @@ class Exchange:
                 FLAGS=self.flags[HALO], num_warps=1, extern_libs=self.libs)
 
     def allreduce(self, value, channel):
-        if self.rounds is not None:
+        if self.hier is not None:
+            node_id, lsa_size, node_rounds = self.hier
+            allreduce_hierarchical_kernel[(1,)](
+                self.comm.dev_comm, self.window.handle, node_id,
+                self.comm.lsa_rank, self.counters, value, CHANNEL=channel,
+                SIGNALS=self.signals[channel], SLOTS=self.slots[channel],
+                FLAGS=self.flags[channel], LSA_SIZE=lsa_size,
+                NODE_ROUNDS=node_rounds, num_warps=1, extern_libs=self.libs)
+        elif self.rounds is not None:
             allreduce_butterfly_kernel[(1,)](
                 self.comm.dev_comm, self.window.handle, self.comm.rank,
                 self.counters, self.lsa_of, value, CHANNEL=channel,
@@ -267,14 +346,24 @@ class Exchange:
         return value
 
 
-_exchanges = {}
+_exchanges: dict[int, tuple[object, Exchange]] = {}
 
 
 def exchange_for(spmv: Spmv, device) -> Exchange:
     key = id(spmv.part)
-    if key not in _exchanges:
-        _exchanges[key] = Exchange(spmv.part, device)
-    return _exchanges[key]
+    entry = _exchanges.get(key)
+    if entry is not None and entry[0] is spmv.part:
+        return entry[1]
+    ex = Exchange(spmv.part, device)
+    _exchanges[key] = (spmv.part, ex)
+    return ex
+
+
+def close_exchanges() -> None:
+    """Destroy every cached Exchange (collective)."""
+    while _exchanges:
+        _, (_, ex) = _exchanges.popitem()
+        ex.close()
 
 
 def solve(spmv: Spmv, b, tol, maxiter, graph=True):
@@ -285,7 +374,7 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=True):
     owned = part.owned
     device = b.device
     ex = exchange_for(spmv, device)
-    grid = acg_kernels.vector_grid(device)
+    grid = acg_kernels.vector_grid(device, owned)
     x = torch.zeros(owned, dtype=torch.float64, device=device)
     r = torch.empty_like(x)
     pg = ex.p
@@ -296,6 +385,7 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=True):
     bnrm2sqr, rnrm2sqr, rnrm2sqr_prev, pdott = torch.zeros(
         4, 1, dtype=torch.float64, device=device)
     host_rnrm2sqr = torch.empty(1, dtype=torch.float64, pin_memory=True)
+    host_done = torch.zeros(1, dtype=torch.int64, pin_memory=True)
     sidestream = torch.cuda.Stream(device)
     copystream = torch.cuda.Stream(device)
     p_ready, sent = torch.cuda.Event(), torch.cuda.Event()
@@ -309,23 +399,27 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=True):
     acg_kernels.dot(r, r, rnrm2sqr, partials, grid)
     history = [ex.allreduce(rnrm2sqr, CHANNEL_B).item()]
     threshold = tol * math.sqrt(history[0])
-    if math.sqrt(history[0]) < threshold:
-        return x, 0, torch.tensor(history)
+    if history[0] == 0.0 or math.sqrt(history[0]) < threshold:
+        return x, 0, torch.tensor(history, dtype=torch.float64)
 
     def iteration():
         stream = torch.cuda.current_stream()
-        tick_kernel[(1,)](ex.counters, CHANNEL=HALO)
-        p_ready.record(stream)
-        sidestream.wait_event(p_ready)
-        with torch.cuda.stream(sidestream):
-            ex.halo_send()
-            sent.record(sidestream)
+        if ex.neighbours:
+            tick_kernel[(1,)](ex.counters, CHANNEL=HALO)
+            p_ready.record(stream)
+            sidestream.wait_event(p_ready)
+            with torch.cuda.stream(sidestream):
+                ex.halo_send()
+                sent.record(sidestream)
         cg.spmv(part.inner, spmv.inner, pg, t)
         if part.border:
             ex.halo_wait()
             cg.spmv(part.outer, spmv.outer, pg[part.interior:],
                     t[part.interior:], accumulate=True)
         acg_kernels.dot(p, t, pdott, partials, grid)
+        # Ensure halo_send has finished using p and the GIN QP before allreduce.
+        if ex.neighbours:
+            stream.wait_event(sent)
         ex.allreduce(pdott, CHANNEL_A)
         rnrm2sqr_prev.copy_(rnrm2sqr)
         acg_kernels.daxpy_minus_alpha(rnrm2sqr, pdott, t, r, grid)
@@ -335,14 +429,15 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=True):
         copystream.wait_event(copied)
         with torch.cuda.stream(copystream):
             host_rnrm2sqr.copy_(rnrm2sqr, non_blocking=True)
+            host_done.copy_(ex.counters[CHANNEL_B:CHANNEL_B + 1],
+                            non_blocking=True)
             received.record(copystream)
         acg_kernels.daxpy_alpha(rnrm2sqr_prev, pdott, p, x, grid)
-        stream.wait_event(sent)  # the halo has read p before p changes
         acg_kernels.daypx_beta(rnrm2sqr, rnrm2sqr_prev, p, r, grid)
         stream.wait_event(received)
 
     replay = iteration
-    if graph:
+    if graph and maxiter > 0:
         g = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         with nvtx("capture"):
@@ -350,17 +445,22 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=True):
                 iteration()
         replay = g.replay
     stream = torch.cuda.current_stream()
+    base_use = int(ex.counters[CHANNEL_B].item())
 
     k = 0
     while k < maxiter:
         with nvtx("replay"):
             replay()
         with nvtx("wait for r.r"):
-            stream.synchronize()
+            # Wake as soon as copystream delivers r.r, while daxpy_alpha and
+            # daypx_beta still run on `stream`, overlapping host check and the
+            # next graph replay with those trailing vector updates.
+            nt.wait_host_flag(host_done, base_use + k + 1)
         k += 1
         history.append(host_rnrm2sqr.item())
         if math.sqrt(history[-1]) < threshold:
             break
+    stream.synchronize()
     return x, k, torch.tensor(history, dtype=torch.float64)
 
 
@@ -372,4 +472,5 @@ def warmup(spmv, b, tol, maxiter):
 
 
 if __name__ == "__main__":
-    sys.exit(cg_dist.main(solve=solve, warmup=warmup, solver="triton-acg-gin"))
+    sys.exit(cg_dist.main(solve=solve, warmup=warmup, solver="triton-acg-gin",
+                          cleanup=close_exchanges))

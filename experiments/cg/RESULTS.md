@@ -2,8 +2,7 @@
 
 Every measurement made so far in `experiments/cg/`, with what each one shows.
 aCG's CUDA CG (`acg-cuda --solver acg`) is the baseline throughout. For the
-plan, the code layout and how to continue, read `HANDOFF.md`. Last updated
-2026-12-03 (section 9, the NCCL GIN variant, added).
+plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-12-07 (review fixes and `cg_gin.py` / `cg_graph.py` upgrades).
 
 ## Summary
 
@@ -81,7 +80,7 @@ the CPU every iteration (aCG's rule), or run a fixed number of iterations.
 |---|---|
 | aCG | The baseline, `acg-cuda --solver acg`. One MPI process per GPU, NCCL for communication, cuSPARSE and cuBLAS for the math. |
 | `triton-acg` | Single-GPU Triton CG that issues aCG's kernels in aCG's order, one for one. |
-| `triton` | Single-GPU Triton CG with the iteration fused into 5 kernels, scalars kept on the GPU, convergence tested every 50 iterations. |
+| `triton` | Single-GPU Triton CG with the iteration fused into 5 kernels, scalars kept on the GPU (`--check-every` defaults to 50 in `cg.py`, overridden to 1 in `compare_acg.py` for section 1 to match aCG's per-iteration stopping test). |
 | `triton-acg-dist` | Multi-GPU version of `triton-acg` (`cg_dist.py`): one process per GPU under `torchrun`, NCCL through `torch.distributed`, and aCG's multi-GPU structure (halo exchange overlapped with the local SpMV, two allreduces per iteration). |
 
 **The partition.** Both solvers split the matrix rows with the same METIS
@@ -462,11 +461,9 @@ few microseconds.
 
 This is a property of driving the GPU from Python, not of the GPU work
 (which is aCG's, kernel for kernel) or of NCCL's data transfer (a few µs at
-these sizes). The proposed fix, not yet approved, is to record one
-iteration's GPU work, including the halo exchange and both allreduces, as a
-CUDA graph and replay it each iteration. That keeps the same operations on
-the GPU and cuts the CPU cost per iteration to one replay and the convergence
-test.
+these sizes). Recording one iteration's GPU work, including the halo
+exchange and both allreduces, as a CUDA graph and replaying it each
+iteration removes this CPU cost (implemented and measured in section 8).
 
 ## 6. Profiles: aCG and Triton step by step
 
@@ -552,10 +549,8 @@ from the CUDA-traced run, so if anything they are slightly high.)
 
 This is the same conclusion as section 5, now measured per step and against
 aCG directly: the kernels are as fast as aCG's, and the difference is the CPU
-cost of issuing them from Python and `torch.distributed`. The proposed CUDA
-graph (one replay per iteration, not yet approved or tested with NCCL) would
-remove almost all of the 750 µs, leaving the about 470 µs of GPU work against
-aCG's 495 µs iteration.
+cost of issuing them from Python and `torch.distributed`. Section 8 captures
+an iteration as a CUDA graph to remove almost all of the 750 µs.
 
 **Reproduce.** Traces and aCG's log are in `~/matrices/Bump_2911/profile/`
 (`acg-np4.nsys-rep`, `triton-np4.nsys-rep`, `triton-np4-nvtxonly.nsys-rep`);
@@ -575,7 +570,7 @@ $NSYS profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none -o triton-np4
 # aCG: the mpirun command from HANDOFF.md, with --max-iterations 500 --residual-rtol 0
 $NSYS profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none -o acg-np4 mpirun -np 4 ...
 $NSYS export -t sqlite -o acg-np4.sqlite acg-np4.nsys-rep   # likewise for the others
-python profiling/compare.py acg-np4.sqlite triton-np4.sqlite
+python profiling/compare.py --acg acg-np4.sqlite --triton triton-np4.sqlite
 python profiling/nvtx_only.py triton-np4-nvtxonly.sqlite
 ```
 
@@ -669,7 +664,10 @@ NCCL kernels (halo and both allreduces; their time includes waiting for
 the other ranks, section 6). Host columns: the time the CPU takes to issue
 an iteration, and its wait for r·r at the end. For Triton the host columns
 and the iteration come from the NVTX-only trace (CUDA tracing inflates
-them), so the GPU and host columns of a Triton row are from two runs.
+them), so the GPU and host columns of a Triton row are from two runs;
+Triton's `NCCL` GPU column therefore includes extra spin-waiting caused by
+CUPTI slowing the host during the CUDA-traced run (which is why on Serena
+at 32 GPUs it exceeds the NVTX-only iteration time, 958 vs 951 µs).
 
 | Matrix | GPUs | Solver | SpMV | other kernels | NCCL | host: issue | host: wait | iteration |
 |---|---|---|---|---|---|---|---|---|
@@ -755,10 +753,8 @@ So on 32 GPUs Triton's iteration (840–880 µs untraced) is the slowest
 rank's CPU time plus communication latency, and the GPU work (about 35–120
 µs) no longer matters. This is the same cause as on one node (sections 5
 and 6), made larger by more neighbours per rank and by waiting across
-ranks. Capturing an iteration as a CUDA graph (proposed, not approved or
-tested with NCCL) would remove the per-operation CPU cost, including the
-per-neighbour halo cost; what would remain is the GPU work and NCCL's
-latency, as in aCG.
+ranks. Section 8 captures an iteration as a CUDA graph to remove the
+per-operation CPU cost, including the per-neighbour halo cost.
 
 **Reproduce.** Scripts are in `experiments/cg/mn5/` (`env.sh`, `rank.sh`,
 `partition.sbatch`, `check.sbatch`, `scaling.sbatch`; see the header of
@@ -1044,14 +1040,19 @@ brackets); a communication kernel's time includes waiting for its peers.
    signal bug), so the butterfly is a 2.8× improvement, but not yet
    NCCL's latency.
 
-Ways to cut the reductions further (not tried): reduce within the node
-over NVLink first and run the butterfly between nodes only (three GIN
-rounds either way on 8 nodes, but one GPU per node sends); or a pipelined
-CG with one reduction per iteration, compared against aCG's own pipelined
-solver.
+Ways to cut the reductions and launch gap further (implemented in the code
+after these 2026-12-03 runs; re-run on MareNostrum 5 to measure): inline
+8-byte GIN `putValue` (`nt_gin_put_value_signal`, removing the HBM source
+DMA read), hierarchical intra-node LSA + inter-node GIN leader butterfly
+(`allreduce_hierarchical_kernel`), and waking the host on a pinned flag
+written by `copystream` right after `r·r` so `daxpy_alpha`/`daypx_beta`
+overlap with the host check and next graph replay. A pipelined CG with one
+reduction per iteration (against aCG's `--solver acg-pipelined`) remains
+untried.
 
-**Reproduce.** `gin/build.sh` first (bitcode and host library; needs
-clang 20 and the CUDA 12.2 headers of the HPC SDK, see the script). Locally:
+**Reproduce.** `gin/build.sh` first (bitcode and host library; prefers
+Triton's bundled clang++ with CUDA >= 12.8 so DOCA emits native PTX
+acquire/release fences, see the script). Locally:
 `torchrun --standalone --nproc-per-node N cg_gin.py <parts dir> --b <b.mtx>
 --tol 0 --maxiter 10000 --acg-x <aCG x> --out <dir>` (outputs
 `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`). On MareNostrum

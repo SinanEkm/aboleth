@@ -35,9 +35,12 @@ BLOCK = 1024  # elements per program per step, one per thread
 NUM_WARPS = 32  # 1024 threads, as aCG's blocks
 
 
-def vector_grid(device=None):
+def vector_grid(device=None, n=None):
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    return (PROGRAMS_PER_SM * sms,)
+    programs = PROGRAMS_PER_SM * sms
+    if n is not None:
+        programs = min(programs, max(1, triton.cdiv(n, BLOCK)))
+    return (programs,)
 
 
 @triton.jit
@@ -55,37 +58,43 @@ def dot_kernel(x, y, partials, n, BLOCK: tl.constexpr):
 
 @triton.jit
 def daxpy_alpha_kernel(n, rnrm2sqr, pdott, x, y, BLOCK: tl.constexpr):
-    """y = a x + y, a = rnrm2sqr / pdott."""
-    a = tl.load(rnrm2sqr) / tl.load(pdott)
+    """y = a x + y, a = rnrm2sqr / pdott (0 when pdott == 0)."""
+    denom = tl.load(pdott)
+    a = tl.where(denom != 0.0, tl.load(rnrm2sqr) / denom, 0.0)
     for start in range(tl.program_id(0) * BLOCK, n,
                        tl.num_programs(0) * BLOCK):
         i = start + tl.arange(0, BLOCK)
         live = i < n
-        yi = a * tl.load(x + i, mask=live) + tl.load(y + i, mask=live)
+        yi = (a * tl.load(x + i, mask=live, other=0.0)
+              + tl.load(y + i, mask=live, other=0.0))
         tl.store(y + i, yi, mask=live)
 
 
 @triton.jit
 def daxpy_minus_alpha_kernel(n, rnrm2sqr, pdott, x, y, BLOCK: tl.constexpr):
-    """y = a x + y, a = -rnrm2sqr / pdott."""
-    a = -tl.load(rnrm2sqr) / tl.load(pdott)
+    """y = a x + y, a = -rnrm2sqr / pdott (0 when pdott == 0)."""
+    denom = tl.load(pdott)
+    a = tl.where(denom != 0.0, -tl.load(rnrm2sqr) / denom, 0.0)
     for start in range(tl.program_id(0) * BLOCK, n,
                        tl.num_programs(0) * BLOCK):
         i = start + tl.arange(0, BLOCK)
         live = i < n
-        yi = a * tl.load(x + i, mask=live) + tl.load(y + i, mask=live)
+        yi = (a * tl.load(x + i, mask=live, other=0.0)
+              + tl.load(y + i, mask=live, other=0.0))
         tl.store(y + i, yi, mask=live)
 
 
 @triton.jit
 def daypx_beta_kernel(n, rnrm2sqr, rnrm2sqr_prev, y, x, BLOCK: tl.constexpr):
-    """y = a y + x, a = rnrm2sqr / rnrm2sqr_prev."""
-    a = tl.load(rnrm2sqr) / tl.load(rnrm2sqr_prev)
+    """y = a y + x, a = rnrm2sqr / rnrm2sqr_prev (0 when rnrm2sqr_prev == 0)."""
+    denom = tl.load(rnrm2sqr_prev)
+    a = tl.where(denom != 0.0, tl.load(rnrm2sqr) / denom, 0.0)
     for start in range(tl.program_id(0) * BLOCK, n,
                        tl.num_programs(0) * BLOCK):
         i = start + tl.arange(0, BLOCK)
         live = i < n
-        yi = a * tl.load(y + i, mask=live) + tl.load(x + i, mask=live)
+        yi = (a * tl.load(y + i, mask=live, other=0.0)
+              + tl.load(x + i, mask=live, other=0.0))
         tl.store(y + i, yi, mask=live)
 
 
@@ -93,7 +102,11 @@ def dot(x, y, out, partials, grid):
     """out[0] = x.y, as cublasDdot with the result in device memory."""
     dot_kernel[grid](x, y, partials, x.numel(), BLOCK=BLOCK,
                      num_warps=NUM_WARPS)
-    kernels.reduce(partials, grid[0], out, 0, 0, 1)
+    n = grid[0]
+    block = min(kernels.REDUCE_BLOCK, max(256, triton.next_power_of_2(n)))
+    warps = 4 if block <= 512 else 8 if block <= 2048 else kernels.REDUCE_WARPS
+    kernels.reduce_kernel[(1,)](partials, n, out, 0, BASE=0, RING=1,
+                                BLOCK=block, num_warps=warps)
 
 
 def daxpy_alpha(rnrm2sqr, pdott, x, y, grid):

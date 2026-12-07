@@ -157,7 +157,7 @@ def solve(spmv: Spmv, b, tol, maxiter):
     part = spmv.part
     owned = part.owned
     device = b.device
-    grid = acg_kernels.vector_grid(device)
+    grid = acg_kernels.vector_grid(device, owned)
     x = torch.zeros(owned, dtype=torch.float64, device=device)
     r = torch.empty_like(x)
     pg = torch.zeros(owned + part.ghosts, dtype=torch.float64, device=device)
@@ -181,8 +181,8 @@ def solve(spmv: Spmv, b, tol, maxiter):
     acg_kernels.dot(r, r, rnrm2sqr, partials, grid)
     history = [allreduce(rnrm2sqr).item()]
     threshold = tol * math.sqrt(history[0])
-    if math.sqrt(history[0]) < threshold:
-        return x, 0, torch.tensor(history)
+    if history[0] == 0.0 or math.sqrt(history[0]) < threshold:
+        return x, 0, torch.tensor(history, dtype=torch.float64)
     p_ready.record(stream)
 
     k = 0
@@ -349,7 +349,8 @@ def configure(args, part):
     inner = args.spmv_inner or cg.tune_spmv(part.inner, fused=False)[0]
     outer = None
     if part.border:
-        outer = args.spmv_outer or cg.tune_spmv(part.outer, fused=False)[0]
+        outer = args.spmv_outer or cg.tune_spmv(
+            part.outer, fused=False, accumulate=True)[0]
     return inner, outer
 
 
@@ -385,7 +386,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None, solve=solve, warmup=None,
-         solver="triton-acg-dist") -> int:
+         solver="triton-acg-dist", cleanup=None) -> int:
     """Run `solve` (timed) after `warmup(spmv, b, iterations)` (default:
     `solve` itself), and report as `solver`."""
     global NVTX
@@ -397,7 +398,15 @@ def main(argv=None, solve=solve, warmup=None,
     torch.cuda.set_device(local)
     device = torch.device("cuda", local)
     dist.init_process_group("nccl", device_id=device)
+    try:
+        return _run_main(args, rank, world, device, solve, warmup, solver)
+    finally:
+        if cleanup is not None:
+            cleanup()
+        dist.destroy_process_group()
 
+
+def _run_main(args, rank, world, device, solve, warmup, solver) -> int:
     def say(*text):
         if rank == 0:
             print(*text, flush=True)
@@ -427,7 +436,9 @@ def main(argv=None, solve=solve, warmup=None,
                                          dtype=torch.float64, device=device))
 
     residual, norm_b, error_2, error_inf = norms(spmv, b, x)
-    relative = math.sqrt(max(history[-1].item(), 0.0)) / norm_b
+    r0 = math.sqrt(max(history[0].item(), 0.0))
+    rn = math.sqrt(max(history[-1].item(), 0.0))
+    relative = rn / norm_b if norm_b > 0.0 else 0.0
     h = part.halo
     halo_bytes = [None] * world
     dist.all_gather_object(halo_bytes, (8 * int(h.send_counts.sum()),
@@ -436,7 +447,6 @@ def main(argv=None, solve=solve, warmup=None,
                                      device=device)).item())
     global_x = gather(part, x)
     if rank:
-        dist.destroy_process_group()
         return 0
 
     acg_difference = math.nan
@@ -445,14 +455,15 @@ def main(argv=None, solve=solve, warmup=None,
         acg_difference = float(np.linalg.norm(global_x - xa)
                                / np.linalg.norm(xa))
     exact = args.exact_ones
+    converged = args.tol == 0 or r0 == 0.0 or rn < args.tol * r0
     result = Result(
         solver=solver,
         matrix=part.inner.name.rsplit(".", 2)[0], ranks=world, rows=part.rows,
         nnz=nnz,
         iterations=executed,
-        converged=args.tol == 0 or relative < args.tol,
+        converged=converged,
         relative_residual=relative,
-        true_relative_residual=residual / norm_b,
+        true_relative_residual=residual / norm_b if norm_b > 0.0 else 0.0,
         error_inf=error_inf if exact else math.nan,
         error_2=error_2 / math.sqrt(part.rows) if exact else math.nan,
         seconds=seconds, seconds_per_iteration=seconds / max(1, executed),
@@ -471,7 +482,6 @@ def main(argv=None, solve=solve, warmup=None,
             json.dump(asdict(result), f, indent=2)
         np.save(args.out / "history.npy", history.numpy())
         np.save(args.out / "x.npy", global_x)
-    dist.destroy_process_group()
     return 0 if result.converged else 2
 
 

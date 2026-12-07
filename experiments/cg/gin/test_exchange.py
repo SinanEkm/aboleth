@@ -60,59 +60,59 @@ def main():
     dist.init_process_group("nccl", device_id=device)
     rank, size = dist.get_rank(), dist.get_world_size()
 
-    comm = nt.Comm(device)
-    remote = int((comm.lsa_of < 0).sum())
-    lines = [None] * size
-    dist.all_gather_object(lines, (
-        f"rank {rank} ({os.uname().nodename} GPU {local}): device API "
-        f"{comm.device_api}, GIN type {comm.gin_type}, LSA rank "
-        f"{comm.lsa_rank} of {comm.lsa_size}, remote peers {remote}"))
-    if rank == 0:
-        print("\n".join(lines), flush=True)
+    with nt.Comm(device) as comm:
+        remote = int((comm.lsa_of < 0).sum())
+        lines = [None] * size
+        dist.all_gather_object(lines, (
+            f"rank {rank} ({os.uname().nodename} GPU {local}): device API "
+            f"{comm.device_api}, GIN type {comm.gin_type}, LSA rank "
+            f"{comm.lsa_rank} of {comm.lsa_size}, remote peers {remote}"))
+        if rank == 0:
+            print("\n".join(lines), flush=True)
 
-    win = comm.window((1 + size) * N + size)
-    comm.create_dev_comm(gin_signals=1 if remote else 0)
-    lsa_of = torch.tensor(comm.lsa_of, dtype=torch.int32, device=device)
-    libs = nt.extern_libs(device)
+        win = comm.window((1 + size) * N + size)
+        comm.create_dev_comm(gin_signals=1 if remote else 0)
+        lsa_of = torch.tensor(comm.lsa_of, dtype=torch.int32, device=device)
+        libs = nt.extern_libs(device)
 
-    def run(first, last):
-        for e in range(first, last):
-            exchange[(1,)](comm.dev_comm, win.handle, rank, size, lsa_of,
-                           remote, e, N=N, num_warps=4, extern_libs=libs)
+        def run(first, last):
+            for e in range(first, last):
+                exchange[(1,)](comm.dev_comm, win.handle, rank, size, lsa_of,
+                               remote, e, N=N, num_warps=4, extern_libs=libs)
 
-    run(1, 11)  # compile and warm up
-    torch.cuda.synchronize()
-    dist.barrier()
-    rounds = 1000
-    start = time.perf_counter()
-    run(11, 11 + rounds)
-    torch.cuda.synchronize()
-    us = (time.perf_counter() - start) / rounds * 1e6
+        run(1, 11)  # compile and warm up
+        torch.cuda.synchronize()
+        dist.barrier()
+        rounds = 1000
+        start = time.perf_counter()
+        run(11, 11 + rounds)
+        torch.cuda.synchronize()
+        us = (time.perf_counter() - start) / rounds * 1e6
 
-    # The same rounds on the GPU alone: 100 captured in a CUDA graph.
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run(11 + rounds, 111 + rounds)
-    dist.barrier()
-    torch.cuda.synchronize()
-    start = time.perf_counter()
-    graph.replay()
-    torch.cuda.synchronize()
-    graph_us = (time.perf_counter() - start) / 100 * 1e6
-    last = 110 + rounds
+        # The same rounds on the GPU alone: 100 captured in a CUDA graph.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            run(11 + rounds, 111 + rounds)
+        dist.barrier()
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        graph.replay()
+        torch.cuda.synchronize()
+        graph_us = (time.perf_counter() - start) / 100 * 1e6
+        last = 110 + rounds
 
-    slots = win.tensor[N:(1 + size) * N].view(size, N).cpu()
-    expected = (torch.arange(size, dtype=torch.float64)[:, None] * 1e6
-                + last * 1e3 + torch.arange(N, dtype=torch.float64)[None, :])
-    wrong = int((slots != expected).sum()) - N  # this rank's own slot is unused
-    wrong += int((slots[rank] == expected[rank]).sum())
-    total = torch.tensor([wrong], device=device)
-    dist.all_reduce(total)
-    if rank == 0:
-        print(f"{rounds} rounds with {size - 1} peers ({remote} remote on "
-              f"rank 0): {'correct' if total.item() == 0 else 'WRONG'}, "
-              f"{us:.1f} us per round launched one by one, {graph_us:.1f} "
-              f"us replayed from a CUDA graph", flush=True)
+        slots = win.tensor[N:(1 + size) * N].view(size, N).cpu()
+        expected = (torch.arange(size, dtype=torch.float64)[:, None] * 1e6
+                    + last * 1e3 + torch.arange(N, dtype=torch.float64)[None, :])
+        peers = torch.arange(size) != rank
+        wrong = int((slots[peers] != expected[peers]).sum())
+        total = torch.tensor([wrong], device=device)
+        dist.all_reduce(total)
+        if rank == 0:
+            print(f"{rounds} rounds with {size - 1} peers ({remote} remote on "
+                  f"rank 0): {'correct' if total.item() == 0 else 'WRONG'}, "
+                  f"{us:.1f} us per round launched one by one, {graph_us:.1f} "
+                  f"us replayed from a CUDA graph", flush=True)
     dist.destroy_process_group()
     return 0 if total.item() == 0 else 1
 

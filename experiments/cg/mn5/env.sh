@@ -1,5 +1,5 @@
 # Environment for the CG runs on MareNostrum 5 (ACC partition, 4 H100 per
-# node). Sourced by the job scripts; see mn5/README.md.
+# node). Sourced by the job scripts; see HANDOFF.md and RESULTS.md.
 
 module load gcc/13.2.0 cuda/12.8 openmpi/4.1.5-gcc >/dev/null 2>&1
 

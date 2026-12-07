@@ -2,8 +2,7 @@
 
 Read this first if you continue the CG work in `experiments/cg/`. Every result
 so far, with an explanation of each, is in `RESULTS.md`; keep it updated
-when new results come in. Last updated
-2026-11-28.
+when new results come in. Last updated 2026-12-07.
 
 ## The goal
 
@@ -121,9 +120,9 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
 | `cg_graph.py` | `cg_dist.py`'s solver with each iteration captured once as a CUDA graph and replayed (same kernels, NCCL calls and order; bit for bit the same results). Reuses `cg_dist.main`, which now takes the solve function, its warm-up and the solver name. |
 | `test_cg_graph.py` | `cg_graph.py` bit for bit against `cg_dist.py`: 1 rank in process, 2 and 4 ranks under torchrun. |
 | `nccl_device/` | `devapi_test.cu` (NCCL device API: properties, LSA and GIN exchanges checked and timed against host-issued NCCL), `build.sh`, `mn5.sbatch`. Results in `NOTES.md`. |
-| `cg_gin.py` | The CUDA-graph solver with GPU-initiated communication: Triton kernels send the halo (LSA stores within a node, GIN puts between nodes) and reduce the dot products (butterfly for a power of two of ranks, else all-to-all) through NCCL's device API. `Exchange` holds the symmetric window, the device communicator and the neighbour table. Reuses `cg_dist.main`. |
+| `cg_gin.py` | The CUDA-graph solver with GPU-initiated communication: Triton kernels send the halo (LSA stores within a node, GIN puts between nodes) and reduce the dot products (hierarchical LSA + inter-node `putValue` butterfly across uniform multi-node layouts, flat butterfly for single-node/1-GPU-per-node powers of two, else all-to-all) through NCCL's device API. `Exchange` holds the symmetric window, the device communicator and the neighbour table (cleaned up via `close_exchanges`). Reuses `cg_dist.main`. |
 | `test_cg_gin.py` | `cg_gin.py`: 1 rank bit for bit against `cg_dist.py` (eager and graph); 2 and 4 ranks through `test_cg_dist.SeveralRanksTest` with `program = "cg_gin.py"`. Needs `gin/build.sh` first. |
-| `gin/` | Triton bridge to NCCL's device API: `nccl_triton.cu` (device wrappers, built to bitcode), `nccl_host.cu` (setup, built to `libnccl_triton_host.so`), `nccl_triton.py` (Triton externs and `Comm`), `build.sh` (clang 20 with the HPC SDK's CUDA 12.2 headers, nvcc), `test_exchange.py`; MareNostrum 5 jobs `mn5.sbatch` (exchange test), `check.sbatch` (cg_gin against cg_dist across nodes), `profile.sbatch` with `kernel_times.py`. |
+| `gin/` | Triton bridge to NCCL's device API: `nccl_triton.cu` (device wrappers including `putValue`, built to bitcode), `nccl_host.cu` (setup/teardown and pinned-flag wait, built to `libnccl_triton_host.so`), `nccl_triton.py` (Triton externs and `Comm`), `build.sh` (prefers Triton's bundled clang++ with CUDA >= 12.8, nvcc), `test_exchange.py`; MareNostrum 5 jobs `mn5.sbatch` (exchange test), `check.sbatch` (cg_gin against cg_dist across nodes), `profile.sbatch` with `kernel_times.py`. |
 | `NOTES.md` | Questions and answers along the way (why Triton's NCCL calls cost more, how to cut that cost, NCCL GIN on both machines). |
 | `test_cg_dist.py` | 1 rank bit for bit against `triton-acg`; 2 and 4 ranks (torchrun subprocesses, slabs and scattered rows) against it to rounding. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_cg_dist`. |
 | `test_partition.py` | `unittest` tests for `partition.py`. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition`. |
