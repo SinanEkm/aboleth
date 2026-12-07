@@ -41,10 +41,15 @@ def load(path, iterations=500):
         lens = collections.Counter(len(it) for it in its)
         common = lens.most_common(1)[0][0]
         last = max(i for i, it in enumerate(its) if len(it) == common)
-        its = its[last - iterations + 1:last + 1]
+        its = its[max(0, last - iterations + 1):last + 1]
         out = []
         for it in its:
             out.append([(n.split("_v")[0], s, e, gpu.get((pid, c))) for n, s, e, c in it])
         devs = {g[5] for it in out for _, _, _, g in it if g}
-        ranks[min(devs)] = dict(iters=out, nvtx=nvtx.get(tid, []), tid=tid)
+        if not devs:
+            continue
+        key = min(devs)
+        if key in ranks:
+            key = (key, pid)
+        ranks[key] = dict(iters=out, nvtx=nvtx.get(tid, []), tid=tid)
     return ranks

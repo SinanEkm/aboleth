@@ -59,9 +59,9 @@ def label(it):
     for n, (i, g, st) in enumerate(out):
         if st is None:
             if "reduce" in g[1]:
-                st = out[n - 1][2]
+                st = out[n - 1][2] if n > 0 else "other: reduce"
             else:
-                st = next(x[2] for x in out[n + 1:] if x[2])
+                st = next((x[2] for x in out[n + 1:] if x[2]), "other: helper")
         fixed.append((i, g, st))
     return fixed
 

@@ -79,15 +79,39 @@ class OneRankTest(unittest.TestCase):
                 self.assertTrue(np.array_equal(history.numpy(), history0))
                 self.assertTrue(np.array_equal(x.cpu().numpy(), x0))
 
+    def test_zero_rhs_and_exact_convergence(self):
+        matrix = matrices.load("poisson2d:2", device="cpu")
+        part = partition.split(
+            matrix, np.zeros(matrix.rows, np.int32))[0].to("cuda")
+        spmv = cg_dist.Spmv(part, CONFIG, None)
+        # Zero right-hand side: returns immediately with float64 history and no NaNs.
+        b0 = torch.zeros(matrix.rows, dtype=torch.float64, device="cuda")
+        x, k, history = cg_dist.solve(spmv, b0, 1e-10, 20)
+        self.assertEqual(k, 0)
+        self.assertEqual(history.dtype, torch.float64)
+        self.assertTrue(torch.all(x == 0.0))
+        # Exact convergence on a 4-row system under tol=0 with maxiter > n:
+        # must stay finite (no 0/0 NaN after residual hits zero).
+        b1 = matrix.to_torch().cuda() @ torch.ones(
+            matrix.rows, dtype=torch.float64, device="cuda")
+        x, k, history = cg_dist.solve(spmv, b1, 0.0, 20)
+        self.assertEqual(k, 20)
+        self.assertTrue(torch.isfinite(x).all())
+        self.assertLess((x - 1.0).abs().max().item(), 1e-12)
+        # Empty outer matrix max_row_length must not crash.
+        self.assertEqual(part.outer.max_row_length(), 0)
+
 
 @unittest.skipUnless(torch.cuda.device_count() >= 2, "needs 2 GPUs")
 class SeveralRanksTest(unittest.TestCase):
+    program = "cg_dist.py"  # subclasses check other solvers the same way
+
     def run_dist(self, ranks, spec, part_of, tol, maxiter, out):
         parts = out / "parts.mtx"
         write_partition(parts, part_of)
         command = [sys.executable, "-m", "torch.distributed.run",
                    "--standalone", f"--nproc-per-node={ranks}",
-                   str(HERE / "cg_dist.py"), spec, "--partition", str(parts),
+                   str(HERE / self.program), spec, "--partition", str(parts),
                    "--tol", repr(tol), "--maxiter", str(maxiter),
                    "--warmup", "5", "--spmv-inner", str(CONFIG),
                    "--spmv-outer", str(CONFIG), "--out", str(out)]

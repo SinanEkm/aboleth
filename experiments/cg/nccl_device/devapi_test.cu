@@ -1,6 +1,6 @@
 // Does NCCL's device API (GPU-initiated communication) work on this machine?
 //
-//   mpirun -np 4 ./devapi_test            (see build.sh and README.md)
+//   mpirun -np 4 ./devapi_test            (see build.sh and NOTES.md)
 //
 // One MPI process per GPU. For each rank, prints what
 // ncclCommQueryProperties reports (device API support, multimem, GIN type),
@@ -94,6 +94,7 @@ __global__ void gin_exchange(ncclDevComm comm, ncclWindow_t win, int first,
       local[i] = value(world.rank, it, i);
     __syncthreads();
     if (threadIdx.x == 0) {
+      __threadfence_system();
       for (int p = 0; p < world.nRanks; p++)
         if (!ncclTeamRankIsMember(lsa, world, p))
           gin.put(world, p, win, slot(world.rank), win, 0, N * sizeof(double),
@@ -210,10 +211,15 @@ int main(int argc, char** argv) {
   int* d_errors;
   CUDA_CHECK(cudaMalloc(&d_errors, sizeof(int)));
 
-  int node_size;
-  MPI_Comm_size(node, &node_size);
-  auto same_node = [&](int p) { return p != rank && p / node_size == rank / node_size; };
-  auto other_node = [&](int p) { return p / node_size != rank / node_size; };
+  ncclTeam_t world_team = ncclTeamWorld(comm);
+  ncclTeam_t lsa_team = ncclTeamLsa(comm);
+  int node_size = lsa_team.nRanks;
+  auto same_node = [&](int p) {
+    return p != rank && ncclTeamRankIsMember(lsa_team, world_team, p);
+  };
+  auto other_node = [&](int p) {
+    return !ncclTeamRankIsMember(lsa_team, world_team, p);
+  };
 
   if (props.deviceApiSupport && node_size > 1) {
     ncclDevCommRequirements_t req = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;

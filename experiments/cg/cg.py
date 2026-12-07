@@ -83,22 +83,23 @@ def spmv(matrix, config, p, q, partials=None, accumulate=False):
     )
 
 
-def tune_spmv(matrix, reps=20, fused=True):
+def tune_spmv(matrix, reps=20, fused=True, accumulate=False):
     """The fastest SpMV configuration on `matrix`, and each candidate's time.
 
     Timed as the solver runs it on a random vector: with `fused`, with the
     fused p.q and the reduction of its partials (the triton arm), otherwise
-    the SpMV alone (the triton-acg arm). The best of two rounds counts, so
-    one slow round does not decide.
+    the SpMV alone (the triton-acg arm); `accumulate` times the beta=1
+    outer-SpMV path. The best of two rounds counts, so one slow round does
+    not decide.
     """
     p = torch.rand(matrix.columns, dtype=torch.float64, device="cuda")
-    q = torch.empty(matrix.rows, dtype=torch.float64, device="cuda")
+    q = torch.zeros(matrix.rows, dtype=torch.float64, device="cuda")
     scalars = torch.zeros(3, dtype=torch.float64, device="cuda")
     start, end = torch.cuda.Event(True), torch.cuda.Event(True)
     times = {}
 
     def run(config, partials):
-        spmv(matrix, config, p, q, partials)
+        spmv(matrix, config, p, q, partials, accumulate=accumulate)
         if partials is not None:
             kernels.reduce(partials, partials.numel(), scalars, 0, kernels.PQ.value, 1)
 
@@ -142,6 +143,8 @@ def solve_triton(matrix, config, b, tol, maxiter, check_every):
     history = torch.zeros(maxiter + 1, dtype=torch.float64, device=b.device)
     scalars[kernels.RR.value] = torch.dot(r, r)
     history[0] = scalars[kernels.RR.value]
+    if history[0].item() == 0.0:
+        return x, 0, history[:1]
     threshold = (tol * torch.linalg.vector_norm(b).item()) ** 2
 
     vector_programs = triton.cdiv(rows, VECTOR_BLOCK)
@@ -180,7 +183,7 @@ def solve_triton_acg(matrix, config, b, tol, maxiter):
     made on a second stream.
     """
     device = b.device
-    grid = acg_kernels.vector_grid(device)
+    grid = acg_kernels.vector_grid(device, matrix.rows)
     x = torch.zeros(matrix.rows, dtype=torch.float64, device=device)
     r = torch.empty_like(x)
     p = torch.empty_like(x)
@@ -205,8 +208,8 @@ def solve_triton_acg(matrix, config, b, tol, maxiter):
     acg_kernels.dot(r, r, rnrm2sqr, partials, grid)
     history = [rnrm2sqr.item()]
     threshold = tol * math.sqrt(history[0])
-    if math.sqrt(history[0]) < threshold:
-        return x, 0, torch.tensor(history)
+    if history[0] == 0.0 or math.sqrt(history[0]) < threshold:
+        return x, 0, torch.tensor(history, dtype=torch.float64, device=device)
 
     k = 0
     while k < maxiter:
@@ -270,8 +273,15 @@ def run(arm, matrix, b, args, config=None) -> tuple[Result, torch.Tensor]:
 
     norm_b = torch.linalg.vector_norm(b).item()
     true = torch.linalg.vector_norm(b - matrix.to_torch() @ x).item()
-    relative = math.sqrt(max(history[-1].item(), 0.0)) / norm_b
-    met = torch.nonzero(history <= (args.tol * norm_b) ** 2)
+    r0 = math.sqrt(max(history[0].item(), 0.0))
+    rn = math.sqrt(max(history[-1].item(), 0.0))
+    relative = rn / norm_b if norm_b > 0.0 else 0.0
+    if arm == "triton-acg":
+        met = torch.nonzero(history.clamp_min(0.0).sqrt() < args.tol * r0)
+        converged = r0 == 0.0 or (args.tol > 0 and rn < args.tol * r0)
+    else:
+        met = torch.nonzero(history <= (args.tol * norm_b) ** 2)
+        converged = norm_b == 0.0 or (args.tol > 0 and relative <= args.tol)
     iterations = met[0].item() if met.numel() else executed
     return Result(
         arm=arm,
@@ -280,9 +290,9 @@ def run(arm, matrix, b, args, config=None) -> tuple[Result, torch.Tensor]:
         nnz=matrix.nnz,
         iterations=iterations,
         executed_iterations=executed,
-        converged=relative <= args.tol,
+        converged=converged,
         relative_residual=relative,
-        true_relative_residual=true / norm_b,
+        true_relative_residual=true / norm_b if norm_b > 0.0 else 0.0,
         error_inf=((x - 1.0).abs().max().item() if args.rhs == "a-ones" else math.nan),
         seconds=seconds,
         seconds_per_iteration=seconds / max(1, executed),

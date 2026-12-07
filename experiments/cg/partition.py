@@ -123,7 +123,8 @@ def csr(rows, columns, r, c, v, name) -> matrices.CsrMatrix:
 def split(matrix: matrices.CsrMatrix, part_of: np.ndarray,
           parts: int | None = None) -> list[Part]:
     """Every rank's piece of `matrix` (on the host), for rows assigned to
-    parts by `part_of`."""
+    parts by `part_of`. Assumes a symmetric sparsity pattern (verified by
+    `check`)."""
     n = matrix.rows
     if matrix.columns != n or part_of.size != n:
         raise ValueError("need a square matrix and a part for every row")
@@ -132,11 +133,21 @@ def split(matrix: matrices.CsrMatrix, part_of: np.ndarray,
     col = matrix.col.cpu().numpy()
     val = matrix.val.cpu().numpy()
     row = np.repeat(np.arange(n, dtype=np.int32), np.diff(row_ptr))
-    row_part = part_of[row]
-    col_part = part_of[col]
-    cross = row_part != col_part
+    cross = part_of[row] != part_of[col]
+    cross_row = row[cross]
+    cross_col = col[cross]
+    del row, cross
     is_border = np.zeros(n, dtype=bool)
-    is_border[row[cross]] = True
+    is_border[cross_row] = True
+    cross_rp = part_of[cross_row]
+    cross_cp = part_of[cross_col]
+    cross_order = np.argsort(cross_rp, kind="stable")
+    cross_row = cross_row[cross_order]
+    cross_col = cross_col[cross_order]
+    cross_cp = cross_cp[cross_order]
+    cross_offsets = np.concatenate(
+        [[0], np.cumsum(np.bincount(cross_rp, minlength=parts))])
+    del cross_rp, cross_order
 
     pieces = []
     local = np.empty(n, dtype=np.int64)
@@ -144,21 +155,33 @@ def split(matrix: matrices.CsrMatrix, part_of: np.ndarray,
         mine = part_of == p
         interior = np.flatnonzero(mine & ~is_border)
         border = np.flatnonzero(mine & is_border)
-        cross_p = cross & (row_part == p)
-        ghosts = np.unique(col[cross_p])
+        clo, chi = cross_offsets[p], cross_offsets[p + 1]
+        cp_row = cross_row[clo:chi]
+        cp_col = cross_col[clo:chi]
+        cp_col_part = cross_cp[clo:chi]
+        ghosts = np.unique(cp_col)
         ghosts = ghosts[np.argsort(part_of[ghosts], kind="stable")]
-        global_index = np.concatenate([interior, border, ghosts]).astype(
-            np.int64)
+        owned_global = np.concatenate([interior, border])
+        global_index = np.concatenate([owned_global, ghosts]).astype(np.int64)
         local[:] = -1
         local[global_index] = np.arange(global_index.size)
-        owned = interior.size + border.size
+        owned = owned_global.size
 
-        rows_p = row_part == p
-        r = local[row[rows_p]]
-        c = local[col[rows_p]]
-        v = val[rows_p]
-        order = np.argsort(r, kind="stable")
-        r, c, v = r[order], c[order], v[order]
+        lengths = row_ptr[owned_global + 1] - row_ptr[owned_global]
+        total_p = int(lengths.sum())
+        if total_p:
+            starts = row_ptr[owned_global]
+            r = np.repeat(np.arange(owned, dtype=np.int64), lengths)
+            cum = np.cumsum(lengths)
+            idx = (np.arange(total_p, dtype=np.int64)
+                   - np.repeat(cum - lengths, lengths)
+                   + np.repeat(starts, lengths))
+            c = local[col[idx]]
+            v = val[idx]
+        else:
+            r = np.zeros(0, dtype=np.int64)
+            c = np.zeros(0, dtype=np.int64)
+            v = np.zeros(0, dtype=val.dtype)
         inside = c < owned
         name = f"{matrix.name}.{p}of{parts}"
         inner = csr(owned, owned, r[inside], c[inside], v[inside],
@@ -171,7 +194,7 @@ def split(matrix: matrices.CsrMatrix, part_of: np.ndarray,
                                             return_counts=True)
         sends = []
         for q in neighbours:
-            to_q = np.unique(row[cross_p & (col_part == q)])
+            to_q = np.unique(cp_row[cp_col_part == q])
             sends.append(local[to_q])
         send_counts = np.array([s.size for s in sends], dtype=np.int64)
         send_index = (np.concatenate(sends) if sends
