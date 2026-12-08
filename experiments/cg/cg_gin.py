@@ -243,13 +243,15 @@ class Exchange:
     """The symmetric window, device communicator and tables of one rank.
 
     Window (float64 elements; every region as large as the largest rank's):
-    [p: owned + ghosts][send area][channel A slots: size][channel B slots:
-    size][flags: halo, A, B, size each]. Created once per partition and
-    kept, so flags and counters keep counting across solves; call `close()`
-    (or `close_exchanges()`) before destroying the process group.
+    [p: owned + ghosts][send area][channel A slots: values * size][channel B
+    slots: values * size][flags: halo, A, B, size each]. `values` is how
+    many numbers one reduction combines (1 here; 2 in cg_pipelined.py).
+    Created once per partition and kept, so flags and counters keep
+    counting across solves; call `close()` (or `close_exchanges()`) before
+    destroying the process group.
     """
 
-    def __init__(self, part, device):
+    def __init__(self, part, device, values=1):
         self.comm = comm = nt.Comm(device)
         rank, size = comm.rank, comm.size
         h = part.halo
@@ -260,8 +262,8 @@ class Exchange:
         p_size, send_size = (int(v) for v in sizes.tolist())
         self.send_offset = p_size
         slots_a = p_size + send_size
-        slots_b = slots_a + size
-        flags = slots_b + size
+        slots_b = slots_a + values * size
+        flags = slots_b + values * size
         self.slots = {CHANNEL_A: slots_a * 8, CHANNEL_B: slots_b * 8}
         self.flags = {HALO: flags * 8, CHANNEL_A: (flags + size) * 8,
                       CHANNEL_B: (flags + 2 * size) * 8}

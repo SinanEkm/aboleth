@@ -17,8 +17,11 @@
 #
 # MATRICES_TO_RUN (default all three) picks the matrices, STEPS (default
 # "acg triton profile") the parts to run, PROGRAM (default cg_dist.py; or
-# cg_graph.py, cg_gin.py) the Triton solver, written to <np dir>/$TRITON_OUT
-# (default triton, triton-graph, triton-gin).
+# cg_graph.py, cg_gin.py, cg_pipelined.py) the Triton solver, written to
+# <np dir>/$TRITON_OUT (default triton, triton-graph, triton-gin,
+# triton-pipelined). ACG_SOLVER (default acg; or acg-pipelined) picks aCG's
+# solver, written to <np dir>/$ACG_OUT{.log,-x.mtx} (default acg,
+# acg-pipelined), and the Triton run compares its x with that one.
 set -uo pipefail
 source "$SLURM_SUBMIT_DIR/mn5/env.sh"
 cd "$CODE"
@@ -30,6 +33,8 @@ STEPS=" ${STEPS:-acg triton profile} "
 PROGRAM=${PROGRAM:-cg_dist.py}
 # cg_dist.py -> triton, cg_graph.py -> triton-graph, cg_gin.py -> triton-gin
 TRITON_OUT=${TRITON_OUT:-triton$(p=${PROGRAM%.py}; [[ $p == cg_dist ]] || echo "-${p#cg_}")}
+ACG_SOLVER=${ACG_SOLVER:-acg}
+ACG_OUT=${ACG_OUT:-$ACG_SOLVER}
 NSYS_FLAGS="--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true"
 echo "job $SLURM_JOB_ID: $GPUS GPU(s) on $SLURM_JOB_NODELIST"
 
@@ -37,7 +42,7 @@ acg() {  # acg <iterations> [prefix...]: aCG on GPUS GPUs; x to stdout
   local iterations=$1; shift
   local partition=()
   ((GPUS > 1)) && partition=(--partition="$MATRICES/$m/parts/$m-parts$GPUS.mtx")
-  srun --mpi=pmix --ntasks="$GPUS" "$@" "$ACG" --solver acg --comm nccl \
+  srun --mpi=pmix --ntasks="$GPUS" "$@" "$ACG" --solver "$ACG_SOLVER" --comm nccl \
     "${partition[@]}" --max-iterations "$iterations" --residual-rtol 0 \
     --numfmt %.17g -v "$MATRICES/$m/$m.mtx" "$MATRICES/$m/b.mtx"
 }
@@ -58,16 +63,16 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   echo "=== $m, $GPUS GPU(s) ($(date +%T))"
 
   if [[ $STEPS == *" acg "* ]]; then
-    acg "$ITERATIONS" > "$out/acg-x.raw" 2> "$out/acg.log"
-    echo "aCG exit $?: $(grep -h 'total solver time' "$out/acg.log")"
+    acg "$ITERATIONS" > "$out/$ACG_OUT-x.raw" 2> "$out/$ACG_OUT.log"
+    echo "aCG ($ACG_SOLVER) exit $?: $(grep -h 'total solver time' "$out/$ACG_OUT.log")"
     # x: the MatrixMarket header, comments and numbers, without the
     # warnings other ranks may print to stdout
-    sed -n '/^%%MatrixMarket/,$p' "$out/acg-x.raw" | grep -E '^(%|[-+0-9.eE ]+$)' \
-      > "$out/acg-x.mtx" && rm "$out/acg-x.raw"
+    sed -n '/^%%MatrixMarket/,$p' "$out/$ACG_OUT-x.raw" | grep -E '^(%|[-+0-9.eE ]+$)' \
+      > "$out/$ACG_OUT-x.mtx" && rm "$out/$ACG_OUT-x.raw"
   fi
 
   if [[ $STEPS == *" triton "* ]]; then
-    triton "$ITERATIONS" -- --acg-x "$out/acg-x.mtx" --out "$out/$TRITON_OUT" \
+    triton "$ITERATIONS" -- --acg-x "$out/$ACG_OUT-x.mtx" --out "$out/$TRITON_OUT" \
       > "$out/$TRITON_OUT.log" 2>&1
     echo "Triton ($PROGRAM) exit $?: $(grep -h 'ranks=' "$out/$TRITON_OUT.log")"
   fi

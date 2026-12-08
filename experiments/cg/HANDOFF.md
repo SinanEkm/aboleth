@@ -2,7 +2,7 @@
 
 Read this first if you continue the CG work in `experiments/cg/`. Every result
 so far, with an explanation of each, is in `RESULTS.md`; keep it updated
-when new results come in. Last updated 2026-12-07.
+when new results come in. Last updated 2026-12-08.
 
 ## The goal
 
@@ -22,7 +22,8 @@ communication moves to Aboleth, the compiler this repo is about.
 | 2 | `triton-acg-dist` (`cg_dist.py`): multi-GPU Triton CG over NCCL | done: correct against aCG; **does not scale yet** (host overhead, see Phase 2 result) |
 | — | profiles (Bump, 4 A100s) and scaling to 32 H100s on MareNostrum 5 | done, asked for by the user: `RESULTS.md` sections 6 and 7 |
 | — | CUDA-graph variant (`cg_graph.py`) and an NCCL device API test (`nccl_device/`) | done, asked for by the user: `RESULTS.md` section 8, `NOTES.md` |
-| — | NCCL GIN variant (`cg_gin.py`, `gin/`): GPU-initiated halo and reductions through NCCL's device API | done, asked for by the user: `RESULTS.md` section 9, `NOTES.md`. Correct to 32 GPUs; within 1–19% of aCG on MareNostrum 5 (faster on Serena at 32), the butterfly reductions are half of the 32-GPU iteration |
+| — | NCCL GIN variant (`cg_gin.py`, `gin/`): GPU-initiated halo and reductions through NCCL's device API | done, asked for by the user: `RESULTS.md` sections 9 and 10, `NOTES.md`. Correct to 32 GPUs; after the section 10 changes (hierarchical `putValue` reductions, overlapped host sync) 15% faster than aCG on Serena at 32 H100s, within 2% on Bump, 10% slower on Queen |
+| — | Pipelined CG (`cg_pipelined.py`): aCG's `--solver acg-pipelined` with NCCL GIN communication, no CUDA graph | done, asked for by the user: `RESULTS.md` section 11. Correct to 32 GPUs against aCG's pipelined solver; as fast on 1 GPU; CPU-bound at about 190–215 µs from 16 H100s on, 1.24–1.83× slower than aCG's pipelined solver on 32 |
 | 3 | comparison and benchmark harness against aCG, with per-phase timings | **next; needs the user's go-ahead** |
 | 4 | optimizations (see below), then Aboleth | not started |
 
@@ -40,8 +41,10 @@ The user's decisions (2026-11-26):
 3. **Aboleth** comes only after the multi-GPU Triton CG is verified correct
    against aCG.
 
-Phases 0–2 are committed on branch `feature/cg-triton` (pushed to
-`origin`; no PR yet). Commit and push only when the user asks.
+Phases 0–2, the graph and GIN variants were merged to `main` in PR #4
+(commit `1665886` and before); section 10's results are on `main`.
+`cg_pipelined.py` is not committed yet. Commit and push only when the user
+asks.
 
 ## Machine and environment
 
@@ -95,11 +98,15 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
   every run so far. The exact solution is x = 1.
 - `<m>/parts/<m>-parts{2,4}.mtx`: mtxpartition partition vectors. Parts are
   numbered from 1; aCG and `partition.read_partition` both subtract 1.
+  The 16- and 32-part files (`<m>-parts{16,32}.mtx`) are here too; their
+  `partition.py` caches only on MareNostrum 5 (`$WORK/matrices/<m>/parts/`).
 - `<m>/parts/<m>-parts{2,4}/`: `partition.py`'s cache, `rank{r}.npz` plus
   `meta.json` (Serena about 760 MB, Queen about 3.8 GB). Load these; do not
   re-read the `.mtx`.
 - `<m>/acg-mgpu/`: aCG multi-GPU runs, `np{N}-nccl[-tol*].log` and
   `x-np{N}-nccl[-tol*].mtx`.
+- `<m>/acg-pipelined/`: aCG `--solver acg-pipelined`, 10,000 iterations on
+  1, 2, 4 GPUs (`np{N}-fixed.log`, `x-np{N}-fixed.mtx`).
 - `<m>/<m>-fixed-10000/`, `*-compare-3way*`, and
   `~/matrices/{fixed-10000-*,compare-*-3way*}.json`: the earlier single-GPU
   comparisons (aCG against `triton` and `triton-acg`).
@@ -123,6 +130,9 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
 | `cg_gin.py` | The CUDA-graph solver with GPU-initiated communication: Triton kernels send the halo (LSA stores within a node, GIN puts between nodes) and reduce the dot products (hierarchical LSA + inter-node `putValue` butterfly across uniform multi-node layouts, flat butterfly for single-node/1-GPU-per-node powers of two, else all-to-all) through NCCL's device API. `Exchange` holds the symmetric window, the device communicator and the neighbour table (cleaned up via `close_exchanges`). Reuses `cg_dist.main`. |
 | `test_cg_gin.py` | `cg_gin.py`: 1 rank bit for bit against `cg_dist.py` (eager and graph); 2 and 4 ranks through `test_cg_dist.SeveralRanksTest` with `program = "cg_gin.py"`. Needs `gin/build.sh` first. |
 | `gin/` | Triton bridge to NCCL's device API: `nccl_triton.cu` (device wrappers including `putValue`, built to bitcode), `nccl_host.cu` (setup/teardown and pinned-flag wait, built to `libnccl_triton_host.so`), `nccl_triton.py` (Triton externs and `Comm`), `build.sh` (prefers Triton's bundled clang++ with CUDA >= 12.8, nvcc), `test_exchange.py`; MareNostrum 5 jobs `mn5.sbatch` (exchange test), `check.sbatch` (cg_gin against cg_dist across nodes), `profile.sbatch` with `kernel_times.py`. |
+| `cg_pipelined.py` | aCG's pipelined CG (`--solver acg-pipelined`): one reduction of (r·r, w·r) per pass, the fused six-vector update in one kernel (its γ_prev/α_prev alternate between two slot pairs, since Triton has no grid sync), cg_gin's halo and pair versions of its reductions (`allreduce2_*`). Issued kernel by kernel, no CUDA graph. The halo of w waits for the pass's reduction (a put has no matching receive; see the docstring). Reuses `cg_dist.main`. |
+| `test_cg_pipelined.py` | `cg_pipelined.py` against a PyTorch transcription of aCG's pipelined CG: 1 rank in process; 2, 3, 4 ranks under torchrun. |
+| `mn5/check_pipelined.sbatch` | `cg_pipelined.py` across nodes (64³ Poisson, slabs and scattered) against that reference; on one node it runs `test_cg_pipelined` and `test_cg_gin` first. `mn5/scaling.sbatch` takes `ACG_SOLVER=acg-pipelined` and `PROGRAM=cg_pipelined.py`. |
 | `NOTES.md` | Questions and answers along the way (why Triton's NCCL calls cost more, how to cut that cost, NCCL GIN on both machines). |
 | `test_cg_dist.py` | 1 rank bit for bit against `triton-acg`; 2 and 4 ranks (torchrun subprocesses, slabs and scattered rows) against it to rounding. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_cg_dist`. |
 | `test_partition.py` | `unittest` tests for `partition.py`. Run `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition`. |
@@ -366,7 +376,9 @@ especially on Serena (2.80× on 4 GPUs against 3.64× for Queen).
   `docs/BUILDING.md` lists Hopper and Blackwell only, and this machine has
   A100s, so check that first.
 - d. Pipelined CG (one allreduce per iteration), compared against aCG's
-  `--solver acg-pipelined`.
+  `--solver acg-pipelined`: done without a CUDA graph (`cg_pipelined.py`,
+  `RESULTS.md` section 11). It is CPU-bound from 16 GPUs on; a graph
+  version (or cheaper launches) is the open next step.
 
 ## Gotchas learned so far
 

@@ -2,7 +2,7 @@
 
 Every measurement made so far in `experiments/cg/`, with what each one shows.
 aCG's CUDA CG (`acg-cuda --solver acg`) is the baseline throughout. For the
-plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-12-08 (section 10: MareNostrum 5 re-run after GIN/graph fixes and optimizations).
+plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-12-08 (section 10: MareNostrum 5 re-run after GIN/graph fixes and optimizations; section 11: pipelined CG with NCCL GIN, against aCG's pipelined solver).
 
 ## Summary
 
@@ -52,6 +52,15 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
   (182.3 vs 179.6 µs), and **10% slower on Queen** (247.0 vs 223.8 µs, down
   from 19%); `cg_graph.py` also drops 13–16 µs/iter at 32 GPUs and beats aCG
   on Serena (161.4 vs 169.1 µs).
+- **Pipelined CG** (section 11): `cg_pipelined.py` follows aCG's
+  `--solver acg-pipelined` (one reduction of two numbers per iteration),
+  with NCCL GIN communication and, as asked, no CUDA graph. Its x agrees
+  with aCG's pipelined solver to rounding from 1 to 32 GPUs, and on one GPU
+  it is as fast (within 2%). aCG's pipelined solver is the fastest solver
+  at scale (108–174 µs on 32 H100s, 22–36% faster than aCG's standard one);
+  Triton's, issued kernel by kernel from Python, stops at about 190–215 µs
+  from 16 GPUs on because the CPU issuing the iteration is the bottleneck,
+  so on 32 GPUs it is 1.24–1.83× slower than aCG's pipelined solver.
 
 ### Side-by-side summary: aCG vs Triton (µs/iter, 10,000 iterations)
 
@@ -1160,7 +1169,13 @@ writing the new runs to `triton-graph-v2`, `triton-gin-v2`, and
 
 ### Time per iteration, MareNostrum 5 H100s (10,000 iterations, side by side)
 
-| Matrix | GPUs | aCG (µs/iter) | Triton graph v2 (µs/iter) | vs old graph | Triton GIN v2 (µs/iter) | vs old GIN | GIN v2 / aCG | aCG speedup | GIN v2 speedup |
+Both Triton columns use CUDA graphs: `cg_graph.py` (Triton graph v2) and
+`cg_gin.py` (Triton GIN v2) each capture one iteration as a CUDA graph and
+replay it (`solve(..., graph=True)` is the default, and the timed run does not
+change it). The profile below confirms it: rank 0 of `profile-gin-v2` shows
+502 `cudaGraphLaunch` calls for 500 timed iterations plus 2 in the warm-up.
+
+| Matrix | GPUs | aCG (µs/iter) | Triton graph v2 (µs/iter) | vs old graph | Triton GIN v2 w/Graphs (µs/iter) | vs old GIN | GIN v2 / aCG | aCG speedup | GIN v2 speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Serena | 1 | 644.4 | 647.6 | −7.5 | 648.8 | −8.5 | 1.01× | 1.00 | 1.00 |
 | Serena | 4 | 205.2 | 229.4 | −8.2 | 210.6 | −5.9 | 1.03× | 3.14 | 3.08 |
@@ -1212,6 +1227,214 @@ in brackets):
    speeding up `cg_graph.py` by **13.3–15.8 µs/iter** at 32 GPUs (where
    `cg_graph.py` now beats aCG on Serena, 161.4 vs 169.1 µs).
 
+## 11. Pipelined CG with NCCL GIN, no CUDA graph (`cg_pipelined.py`, 2026-12-08)
+
+A second algorithm: aCG's pipelined CG (`acg-cuda --solver acg-pipelined`,
+`acgsolvercuda_solve_pipelined` in `acg/cgcuda.c`), which needs **one
+reduction per iteration** (of r·r and w·r together) instead of two, at the
+cost of more vectors (w, q, z) and one wider vector update. The baseline
+here is aCG's pipelined solver on the same matrix, b and partition; aCG's
+standard solver (sections 3–10) is listed alongside.
+
+**What the solver does** (`cg_pipelined.py`; the module docstring has the
+details). Setup from x0 = 0: b·b (reduced, unused, as in aCG), r = b,
+w = A r, z = t = p = 0, γ_prev = α_prev = ∞. Then each pass k:
+
+1. γ = r·r and δ = w·r (two `dot`s, as aCG's two `cublasDdot`s), then
+   **one** reduction of the pair;
+2. copy γ to the host on a second stream;
+3. q = A w: the halo of w (cg_gin's `halo_send_kernel`, LSA stores within a
+   node, a GIN put between nodes) next to the inner SpMV, then the outer
+   SpMV;
+4. the host waits for γ and stops if √γ < tol·√γ₀;
+5. aCG's fused update in one kernel: β = γ/γ_prev, α = γ/(δ − βγ/α_prev),
+   z = q + βz, t = w + βt, p = r + βp, x += αp, r −= αt, w −= αz.
+
+As the user asked, the iteration is issued **kernel by kernel from Python,
+without a CUDA graph**; the communication is NCCL's device API, as in
+`cg_gin.py`. Three things differ from aCG, none in the arithmetic:
+
+- **The fused update's scalars.** aCG writes γ_prev and α_prev at the end
+  of its fused kernel after a cooperative grid sync, which Triton has no
+  equivalent of. The two scalars alternate between two pairs of slots
+  instead: each pass reads one pair, and program 0 writes the other.
+- **Reductions of a pair.** cg_gin's hierarchical, butterfly and
+  all-to-all reductions, each message carrying two numbers (two LSA
+  stores, or two inline GIN `putValue`s that both increment the round's
+  signal, so a wait is for two increments per use). Reductions alternate
+  between cg_gin's two channels, one per pass.
+- **When the halo of w may start.** NCCL's send/receive is a rendezvous, so
+  aCG's halo for pass k + 1 can start as soon as w is updated. A GIN or LSA
+  put has no matching receive, so a rank could overwrite a neighbour's
+  ghosts of w while that neighbour is still reading them in pass k's outer
+  SpMV. The halo therefore waits for pass k + 1's reduction, which no rank
+  can finish before every rank has finished pass k. It still runs alongside
+  the inner SpMV.
+
+Like aCG, γ tested in pass k is r_k·r_k, before that pass's update, so a run
+of n iterations reports the residual of iteration n − 1 (the true residual
+below is recomputed from x, so it is of iteration n).
+
+### Correctness
+
+- **Tests** (`test_cg_pipelined.py`, 6 tests, all pass on 4 A100s and on an
+  H100 node, job `49880151`, together with the 5 `test_cg_gin` tests
+  after the change to `cg_gin.Exchange` below). The reference is a
+  PyTorch transcription of aCG's pipelined CG on the whole matrix (cuSPARSE
+  SpMV). On 1 rank and on 2, 3 (all-to-all reduction) and 4 ranks (slabs and
+  scattered rows): iterations within one, x to 1e-9, and ‖r_k‖ to 1e-6
+  relative or 1e-13·‖r_0‖ absolute. The absolute floor is new: pipelined
+  CG's recurrence residual carries rounding of order ε‖r_0‖, which near
+  ‖r‖ ≈ 1e-10‖r_0‖ shows as relative differences of up to 2e-5 (the first
+  test run, with a relative 1e-6 only, failed on exactly those last few
+  entries, as it would for any two correct pipelined solvers). Also: a
+  second solve on the same communicator repeats the first bit for bit; a
+  zero b returns at once; an exactly converged residual stays finite.
+- **Across nodes** (`mn5/check_pipelined.sbatch`, 64³ Poisson, tol 1e-10,
+  against the PyTorch reference on one GPU):
+
+  | Ranks (nodes) | Job | Partition | Iterations | x difference | ‖r‖ history, max relative difference |
+  |---|---|---|---|---|---|
+  | 4 (1) | 49880151 | slabs | 181 / 181 | 9.9e-13 | 1.2e-5 |
+  | 4 (1) | 49880151 | scattered | 181 / 181 | 9.1e-13 | 4.7e-6 |
+  | 32 (8) | 49880230 | slabs | 181 / 181 | 1.5e-12 | 1.3e-5 |
+  | 32 (8) | 49880230 | scattered | 181 / 181 | 9.3e-13 | 4.4e-6 |
+
+  At 32 ranks the reduction is the hierarchical one (three GIN rounds
+  between node leaders), and with scattered rows the halo uses LSA and GIN.
+- **Against aCG's pipelined solver, 10,000 iterations** (relative 2-norm
+  difference of x; aCG's own 1-vs-N difference in brackets):
+
+  | Matrix | 1 / 2 / 4 A100s | 1 / 4 / 16 / 32 H100s (aCG vs aCG on 1 GPU) |
+  |---|---|---|
+  | Serena | 1.8e-5 / 2.3e-6 / 4.6e-5 | 1.5e-6 / 1.8e-5 / 3.8e-5 / 1.5e-5 (— / 2.3e-5 / 4.5e-5 / 6.4e-6) |
+  | Bump | 2.0e-2 / 5.7e-3 / 1.0e-2 | 5.4e-3 / 6.4e-3 / 1.9e-2 / 8.2e-3 (— / 4.6e-3 / 9.7e-3 / 5.7e-3) |
+  | Queen | 2.2e-3 / 1.8e-3 / 2.2e-3 | 1.9e-3 / 3.6e-3 / 1.9e-3 / 1.7e-3 (— / 2.8e-3 / 1.8e-3 / 2.7e-3) |
+
+  Pipelined CG amplifies rounding more than standard CG (aCG's own
+  pipelined solutions on 1, 2 and 4 A100s differ by up to 1.5e-2 on Bump,
+  against 1.3e-3 for its standard solver), and Triton's differences are of
+  that size. The error against x = 1 agrees at every scale (Serena 0.08145;
+  Bump 0.8782–0.8800 for both solvers; Queen 0.94333–0.94348). Two cases
+  were looked at more closely. **Serena on 4 A100s** (4.6e-5, about 3× aCG's
+  own 1-vs-N spread): rerunning with three other SpMV block sizes, which
+  change only the order of additions, moves Triton's x by 2.2–6.0e-5, and
+  those runs are 1.3–2.4e-5 from aCG's, so this is rounding. **Bump on 16
+  H100s** (1.9e-2): there aCG's own x is the outlier (error 0.88001 against
+  0.8791–0.8794 for aCG on 1, 4 and 32 GPUs), and on the A100s two correct
+  pipelined solutions (aCG and Triton on 1 GPU) are 2.0e-2 apart.
+
+### Time per iteration, 4 A100s (10,000 iterations)
+
+| Matrix | GPUs | aCG pipelined | Triton pipelined | Triton / aCG | aCG standard (section 3) |
+|---|---:|---:|---:|---:|---:|
+| Serena | 1 | 872.2 | 864.2 | 0.99× | 823.7 |
+| Serena | 2 | 474.6 | 520.7 | 1.10× | 478.0 |
+| Serena | 4 | 268.2 | 364.6 | 1.36× | 294.3 |
+| Bump_2911 | 1 | 1743.8 | 1636.0 | 0.94× | 1663.5 |
+| Bump_2911 | 2 | 911.9 | 956.6 | 1.05× | 904.2 |
+| Bump_2911 | 4 | 481.8 | 542.8 | 1.13× | 494.5 |
+| Queen_4147 | 1 | 3954.1 | 3990.6 | 1.01× | 3842.1 |
+| Queen_4147 | 2 | 2030.4 | 2120.6 | 1.04× | 2020.0 |
+| Queen_4147 | 4 | 1048.7 | 1132.5 | 1.08× | 1055.0 |
+
+### Time per iteration, MareNostrum 5 H100s (10,000 iterations)
+
+| Matrix | GPUs | aCG pipelined | Triton pipelined | Triton / aCG | aCG speedup | Triton speedup | aCG standard | Triton GIN v2 w/Graphs (section 10) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Serena | 1 | 692.0 | 693.0 | 1.00× | 1.00 | 1.00 | 644.4 | 648.8 |
+| Serena | 4 | 195.3 | 219.8 | 1.13× | 3.54 | 3.15 | 205.2 | 210.6 |
+| Serena | 16 | 112.2 | 189.3 | 1.69× | 6.17 | 3.66 | 166.8 | 173.6 |
+| Serena | 32 | 108.2 | 197.6 | 1.83× | 6.40 | 3.51 | 169.1 | 143.9 |
+| Bump_2911 | 1 | 1402.3 | 1372.9 | 0.98× | 1.00 | 1.00 | 1326.3 | 1300.7 |
+| Bump_2911 | 4 | 367.4 | 408.1 | 1.11× | 3.82 | 3.36 | 357.8 | 360.6 |
+| Bump_2911 | 16 | 146.2 | 200.1 | 1.37× | 9.59 | 6.86 | 200.6 | 210.5 |
+| Bump_2911 | 32 | 126.9 | 198.2 | 1.56× | 11.05 | 6.93 | 179.6 | 182.3 |
+| Queen_4147 | 1 | 3152.6 | 3146.6 | 1.00× | 1.00 | 1.00 | 3055.2 | 3045.1 |
+| Queen_4147 | 4 | 811.6 | 851.7 | 1.05× | 3.88 | 3.69 | 791.3 | 780.2 |
+| Queen_4147 | 16 | 243.5 | 297.2 | 1.22× | 12.95 | 10.59 | 291.3 | 316.7 |
+| Queen_4147 | 32 | 173.7 | 215.0 | 1.24× | 18.15 | 14.64 | 223.8 | 247.0 |
+
+(Jobs `49880376` (1 GPU), `49880529` (4), `49880613` (16, 4 nodes) and
+`49880685` (32, 8 nodes). aCG standard and Triton GIN are the section 7 and
+10 runs, on other nodes and days.)
+
+### Host time per iteration, Serena on 4 A100s
+
+From an NVTX-only Nsight Systems trace (`--nvtx`, 2,000 iterations, 407
+µs per iteration under the trace), mean per rank:
+
+| Step (host) | µs per iteration |
+|---|---:|
+| two dots (4 launches) | 83.9 |
+| halo send (counter tick, event, side-stream launch, event) | 70.1 |
+| copy γ to the host (events, copy on the second stream) | 50.4 |
+| fused update | 48.6 |
+| outer SpMV | 37.5 |
+| inner SpMV | 27.2 |
+| reduction | 22.6 |
+| halo wait | 19.2 |
+| **wait for γ** | **14.0** |
+| sum of ranges | 373.6 |
+
+### What this shows
+
+1. **On one GPU Triton's pipelined CG is as fast as aCG's** (within 2% on
+   MareNostrum 5, 6% faster on Bump on an A100), so its kernels, including
+   the fused six-vector update, are as fast as aCG's.
+2. **aCG's pipelined solver is the better algorithm at scale.** With one
+   reduction instead of two it is 22–36% faster than aCG's standard solver on
+   32 H100s (108 vs 169 µs on Serena, 127 vs 180 on Bump, 174 vs 224 on
+   Queen) and scales to 6.4×, 11.1× and 18.2×. Each GPU does a little more
+   vector work, so on 1 GPU it is 3–7% slower than the standard solver.
+3. **Without a CUDA graph, Triton's pipelined CG is limited by the CPU from
+   16 GPUs on.** Its time stops falling at about 190–215 µs on 16 and 32
+   H100s, whatever the matrix, so on 32 GPUs it is 1.24× (Queen) to 1.83×
+   (Serena) slower than aCG's pipelined solver. On 4 A100s (Serena) the CPU
+   spends about 375 µs issuing each iteration and waits only 14 µs for the
+   GPU: the iteration is the time Python, Triton's launcher and the torch
+   event and stream calls take to issue 11 launches and their events. On
+   MareNostrum 5's faster CPUs the same work takes about 190 µs (not
+   profiled there; this is the plateau). Pipelining in aCG only helps when
+   the CPU runs ahead of the GPU: aCG issues the next pass while the GPU
+   is still in the SpMV. In Triton the GPU waits for the CPU instead.
+4. **It still beats eager standard CG by far** (sections 5 and 7: 844–881
+   µs on 32 GPUs, against 198–215 here): the halo and the reduction cost the
+   CPU one launch each instead of `torch.distributed`'s bookkeeping, and
+   there is one reduction per iteration instead of two. On Queen at 32 GPUs
+   it is also faster than the CUDA-graph standard-CG variants (215 vs 247
+   µs for `cg_gin.py`, 253 for `cg_graph.py`), the one case where the GPU
+   work still exceeds the CPU cost.
+
+The way to close the gap is the one sections 8–10 took for standard CG:
+capture a pass as a CUDA graph (with the convergence test reading γ from
+a pinned flag as `cg_gin.py` does), or cut the per-launch CPU cost. The
+cost of a graph here is that a pass's two halves (before and after the
+host's test) would need two graphs, or the test moved after the update, as
+`cg_gin.py` does. Not done; the user asked for no CUDA graph in this
+variant.
+
+**Change to `cg_gin.py`.** `Exchange` takes `values` (default 1), the
+numbers per reduction, and sizes its reduction slots by it;
+`cg_pipelined.Exchange` passes 2. With the default, the window layout and
+every kernel are unchanged (all `test_cg_gin` tests pass).
+
+**Reproduce.** aCG locally: the `mpirun` command in `HANDOFF.md` with
+`--solver acg-pipelined` (1 GPU: `-np 1 --comm none`, no partition); outputs
+`~/matrices/<m>/acg-pipelined/np{1,2,4}-fixed.log` and `x-np*-fixed.mtx`.
+Triton locally: `torchrun --standalone --nproc-per-node N cg_pipelined.py
+<parts dir, or the .mtx for 1 GPU> --b <b.mtx> --tol 0 --maxiter 10000
+--acg-x <aCG pipelined x> --out <dir>`; outputs
+`~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined/` and `.log` (Serena's
+SpMV-configuration reruns in `np4-fixed-pipelined-cfg-*/`). Tests:
+`../../.venv/bin/python -m unittest -v test_cg_pipelined`. On MareNostrum 5:
+`sbatch --nodes=N/4 --ntasks-per-node=4 --export=ALL,GPUS=N,STEPS="acg
+triton",ACG_SOLVER=acg-pipelined,PROGRAM=cg_pipelined.py mn5/scaling.sbatch`
+(1 GPU: `--nodes=1 --ntasks-per-node=1 --gpus-per-node=1`), writing
+`<m>/np<N>/acg-pipelined{.log,-x.mtx}` and `triton-pipelined/`; and
+`sbatch --nodes=N mn5/check_pipelined.sbatch` (on one node it runs the
+unit tests first).
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -1230,6 +1453,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | Profiles (section 6) | `~/matrices/Bump_2911/profile/` (Nsight Systems traces of both solvers, aCG's log) |
 | CUDA-graph variant (section 8) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/` and `.log`; MareNostrum 5: `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/triton-graph/` and `triton-graph.log` |
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
+| Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}` and `triton-pipelined/`, cross-node checks in `pipelined-check-{49880151,49880230}/`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`) |
 | MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |
 
 Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
@@ -1237,5 +1461,5 @@ Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
 single-GPU comparisons with `compare_acg.py`; partitions with
 `mtxpartition --parts=N -v <m>.mtx > <m>-partsN.mtx`, then `partition.py`).
 The tests run with
-`cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition test_cg_dist test_cg_graph test_cg_gin`
-(`test_cg_gin` needs `gin/build.sh` to have been run).
+`cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition test_cg_dist test_cg_graph test_cg_gin test_cg_pipelined`
+(`test_cg_gin` and `test_cg_pipelined` need `gin/build.sh` to have been run).
