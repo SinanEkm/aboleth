@@ -1715,20 +1715,30 @@ within 0.5% of section 11's except on 32 GPUs: Serena 113.9 against 108.2
 ### aCG with two and three streams (2026-12-09)
 
 "2-stream" in the tables of sections 11 and 12 is aCG run with
-`--comm nccl`: one stream for compute (the dots, the NCCL allreduce, the
-SpMV and the update) and one that copies γ to the host, plus aCG's halo
-stream. "3-stream" is `--comm nccl-split`, which adds a stream and a split
-NCCL communicator for the allreduce, so that the allreduce can overlap the
-SpMV.
+`--comm nccl`: a compute stream (the dots, the NCCL allreduce, the SpMV
+and the update) and a halo stream (NCCL send/receive), one NCCL
+communicator. "3-stream" is `--comm nccl-split`: the allreduce moves to a
+third stream (`collective_stream`, highest priority; the halo stream is
+middle priority and the compute stream lowest), and the allreduce and the
+halo each get their own communicator split from the main one
+(`ncclCommSplit`), so that the allreduce can overlap the SpMV. Both also
+have a small stream that copies γ to the host, which the names do not
+count.
 
 `--comm nccl-split` exists only in the newer aCG of the SC'26 artifact
 (`sc26-artifact-v4` on MareNostrum 5, aCG commit `5ff8adb`), and there
 only in its pipelined *preconditioned* CG (`--solver
-acg-pipelined-preconditioned`). The baseline aCG has neither. So the
-3-stream column is that solver with `--preconditioner 0` (no
-preconditioner) and the artifact's settings for its PIPE-PCG-nccl-split
-runs (`--allreduce-cta 1 --p2p-cta 8`). The table also has the same
-solver with `--comm nccl` (2-stream), so that the effect of the third
+acg-pipelined-preconditioned`, `acgsolvercuda_solve_pipelined_preconditioned`
+in `acg/cgcuda.c`). The baseline aCG has neither. So the 3-stream column
+is the artifact's MareNostrum 5 binary (`sc26-artifact-v4/bin/acg-cuda`,
+NVHPC 25.5, its own NCCL) running that solver with `--preconditioner 0`
+(no preconditioner) and the options of the artifact's
+PIPE-PCG-nccl-split runs (`--allreduce-cta 1 --p2p-cta 8`). In the CUDA
+build those two options are printed but not used: `acgcomm_init_nccl_split`
+fixes the split communicators at `maxCTAs` 2 (allreduce) and 4 (halo); only
+the AMD (RCCL) path applies them. The artifact's `marenostrum5.patch`
+also turns NCCL CollNet off for them. The table also has the same solver
+and binary with `--comm nccl` (2-stream), so that the effect of the third
 stream is measured on one solver.
 
 All four ran in one job per GPU count, on the same nodes, 10,000
@@ -1868,8 +1878,73 @@ two streams comes from. Two things lose it again:
   `cudaStreamSynchronize` for γ (121 µs on rank 5 at 32 GPUs) and makes a
   synchronous `cudaMemcpy` before it launches the outer SpMV and the
   update. So the GPU is idle 85 µs per iteration, waiting for the host.
-- **Slower halo.** Its NCCL SendRecv takes about twice as long (58 µs)
-  when it runs alongside the allreduce.
+- **Slower halo.** Its NCCL SendRecv takes about twice as long (58 µs,
+  against 25 µs for the 2-stream baseline). Its communicator is capped at
+  4 CTAs, and it runs alongside the allreduce; I have not separated the
+  two causes.
+
+**Why the baseline's 2-stream solver beats the artifact's 3-stream one,
+while 3-stream beats the artifact's own 2-stream.** Two separate effects,
+µs per iteration on 32 H100s:
+
+| Matrix | aCG pipelined, 2-stream | aCG PCG, 2-stream | aCG PCG, 3-stream |
+|---|---:|---:|---:|
+| Serena | 117.4 | 181.3 (+64) | 141.7 (−40 from 2-stream) |
+| Bump_2911 | 130.9 | 201.5 (+71) | 158.3 (−43) |
+| Queen_4147 | 173.8 | 247.9 (+74) | 193.6 (−54) |
+
+Moving to the artifact's solver costs 64–74 µs per iteration. The third
+stream wins back 40–54 µs of that, so 3-stream stays 20–25 µs behind the
+baseline. One iteration of the artifact's 2-stream solver (Serena, rank 5
+of 32, 238 µs traced) shows where the cost comes from:
+
+```
+aCG PCG, 2-stream
+   11.6 -  38.0  dot, reduce, dot, reduce          (compute stream)
+   59.2 - 120.3  NCCL AllReduce                   61.1
+  139.7 - 170.3  csr_partition, SpMV inner        (launched after the sync)
+  150.3 - 177.7  NCCL SendRecv                    27.5
+  208.0 - 219.4  csr_partition, SpMV outer
+  231.1 - 237.9  fused update
+  host: cudaStreamSynchronize 61.8 - 145.7, then about 30 more CUDA calls
+        (launches and event records, about 3 us each) for the rest
+```
+
+1. **The host blocks before the SpMV is queued.**
+   - **The baseline** queues the dots, the allreduce and both SpMVs, and
+     only then waits for γ (`cudaStreamSynchronize` on the copy stream,
+     `acg/cgcuda.c:1759`). The GPU always has work queued; only the
+     update waits for the host.
+   - **The artifact's solver** blocks right after the allreduce, before
+     launching the SpMV. When it wakes up, the GPU has nothing queued and
+     follows the host's pace for the rest of the iteration: SpMV, halo,
+     outer SpMV and update are issued one call at a time with event
+     records between them (64 CUDA calls per iteration, against 46). Its
+     GPU is idle 118 µs per iteration, against 27 for the baseline.
+2. **More GPU work per iteration:** a `csr_partition_kernel` before each
+   SpMV, vector copies for the identity "preconditioner", and a fused
+   update that handles more vectors (25 against 13 µs on 4 GPUs). On 1
+   GPU, with no communication, this alone makes it 7–15% slower (Serena
+   792.8 against 691.5 µs).
+
+**What the third stream fixes.** The allreduce leaves the compute stream,
+and the inner SpMV is launched before the host blocks, so the two run
+together. The time before the SpMV starts falls from 135 to 85 µs, and
+GPU idle from 118 to 85 µs. That is the 1.13–1.31× gain on 16 and 32 GPUs
+(1–8% on 1 and 4, where the allreduce is short).
+
+**What it does not fix.**
+- **Host wait before the outer SpMV:** the host still waits for γ before
+  it launches the outer SpMV and the update (`cudaStreamSynchronize` for
+  121 µs, then a synchronous `cudaMemcpy`).
+- **Extra GPU work:** cause 2 is unchanged.
+- **Slower halo:** see above.
+
+So the third stream is the right fix for the allreduce, applied to a
+solver whose host loop already loses more than that fix gains. The
+baseline's pipelined CG with an allreduce stream, its host still waiting
+for γ only before the update, would probably benefit most, but that
+version does not exist and was not tried.
 
 **Kernel by kernel, aCG is faster.** On 4 GPUs cuSPARSE's SpMV takes 148.5
 µs per iteration against Triton's 158.1, and aCG's fused update 13.0 µs

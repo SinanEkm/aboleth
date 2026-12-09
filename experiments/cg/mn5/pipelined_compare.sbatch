@@ -15,8 +15,11 @@
 #   acgpcg-2s    SC'26 artifact aCG, --solver acg-pipelined-preconditioned
 #                --preconditioner 0 --comm nccl (two streams)
 #   acgpcg-3s    the same with --comm nccl-split --allreduce-cta 1
-#                --p2p-cta 8 (a third stream and a split NCCL communicator
-#                for the allreduce), as the artifact's PIPE-PCG-nccl-split
+#                --p2p-cta 8, as the artifact's PIPE-PCG-nccl-split: the
+#                allreduce on a third stream, the allreduce and the halo on
+#                communicators split from the main one. (The CUDA build
+#                ignores the two CTA options: the split communicators get
+#                maxCTAs 2 and 4.)
 #   triton       cg_pipelined_graph.py
 #
 # STEPS (default "time profile"): "time" runs ITERATIONS (10,000)
