@@ -17,9 +17,9 @@
 #
 # MATRICES_TO_RUN (default all three) picks the matrices, STEPS (default
 # "acg triton profile") the parts to run, PROGRAM (default cg_dist.py; or
-# cg_graph.py, cg_gin.py, cg_pipelined.py) the Triton solver, written to
-# <np dir>/$TRITON_OUT (default triton, triton-graph, triton-gin,
-# triton-pipelined). ACG_SOLVER (default acg; or acg-pipelined) picks aCG's
+# cg_graph.py, cg_gin.py, cg_pipelined.py, cg_pipelined_graph.py) the
+# Triton solver, written to <np dir>/$TRITON_OUT (default triton,
+# triton-graph, triton-gin, triton-pipelined, triton-pipelined_graph). ACG_SOLVER (default acg; or acg-pipelined) picks aCG's
 # solver, written to <np dir>/$ACG_OUT{.log,-x.mtx} (default acg,
 # acg-pipelined), and the Triton run compares its x with that one.
 set -uo pipefail

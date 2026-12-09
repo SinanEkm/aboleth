@@ -9,11 +9,12 @@
 #SBATCH --time=00:30:00
 #SBATCH --output=/gpfs/scratch/etur02/koc037305/cg-scaling/logs/%x-%j.out
 
-# cg_pipelined.py across nodes on a 3D Poisson matrix with b = A 1, against
+# cg_pipelined.py (or PROGRAM, e.g. cg_pipelined_graph.py) across nodes on a 3D Poisson matrix with b = A 1, against
 # test_cg_pipelined.reference (aCG's pipelined CG in PyTorch on one GPU):
 # 4 ranks per node, contiguous slabs and scattered rows (every rank
 # neighbours every other, so the halo goes over LSA and GIN). On one node
-# (--nodes=1) it runs the unit tests (test_cg_pipelined, test_cg_gin) first.
+# (--nodes=1) it runs the unit tests (test_cg_pipelined,
+# test_cg_pipelined_graph, test_cg_gin) first.
 # Submit from $WORK/code, with --nodes=N to change the default of 2.
 set -uo pipefail
 source "$SLURM_SUBMIT_DIR/mn5/env.sh"
@@ -21,12 +22,13 @@ cd "$CODE"
 out=$WORK/results/pipelined-check-$SLURM_JOB_ID
 mkdir -p "$out"
 ranks=$SLURM_NTASKS
-echo "job $SLURM_JOB_ID: $ranks ranks on $SLURM_JOB_NODELIST"
+PROGRAM=${PROGRAM:-cg_pipelined.py}
+echo "job $SLURM_JOB_ID: $PROGRAM, $ranks ranks on $SLURM_JOB_NODELIST"
 
 if ((SLURM_NNODES == 1)); then
   echo "=== tests"
   srun --nodes=1 --ntasks=1 --gpus-per-node=4 \
-    python -m unittest -v test_cg_pipelined test_cg_gin 2>&1 | tail -25
+    python -m unittest -v test_cg_pipelined test_cg_pipelined_graph test_cg_gin 2>&1 | tail -40
 fi
 
 python - "$out/scattered.mtx" "$ranks" <<'EOF'
@@ -40,7 +42,7 @@ with open(sys.argv[1], "w") as f:
 EOF
 for partition in slabs "$out/scattered.mtx"; do
   name=$(basename "$partition" .mtx)
-  srun --ntasks="$ranks" mn5/rank.sh python cg_pipelined.py poisson3d:64 \
+  srun --ntasks="$ranks" mn5/rank.sh python "$PROGRAM" poisson3d:64 \
     --partition "$partition" --tol 1e-10 --maxiter 2000 \
     --spmv-inner 128x8/w4 --spmv-outer 128x8/w4 \
     --out "$out/$name" > "$out/$name.log" 2>&1

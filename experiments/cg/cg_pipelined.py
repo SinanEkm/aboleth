@@ -117,10 +117,18 @@ def dot2(r, w, out, partials_rr, partials_wr, grid):
 @triton.jit
 def pipelined_update_kernel(n, gamma, delta, gamma_prev, alpha_prev,
                             gamma_next, alpha_next, q, p, r, t, x, z, w,
-                            BLOCK: tl.constexpr):
+                            stop, BLOCK: tl.constexpr,
+                            HAS_STOP: tl.constexpr = False):
     """aCG's acgsolvercuda_pipelined_daxpy_fused_kernel; program 0 stores
     gamma and alpha to gamma_next and alpha_next (aCG: after a grid sync,
-    into gamma_prev and alpha_prev). Loads each of the 7 vectors once."""
+    into gamma_prev and alpha_prev). Loads each of the 7 vectors once.
+    With HAS_STOP, does nothing if stop[0] != 0 (the convergence test made
+    on the GPU, for cg_pipelined_graph.py)."""
+    if HAS_STOP:
+        go = tl.load(stop) == 0.0
+        n = tl.where(go, n, 0)
+    else:
+        go = True
     g = tl.load(gamma)
     gp = tl.load(gamma_prev)
     ap = tl.load(alpha_prev)
@@ -144,7 +152,7 @@ def pipelined_update_kernel(n, gamma, delta, gamma_prev, alpha_prev,
                  mask=live)
         tl.store(r + i, ri - alpha * ti, mask=live)
         tl.store(w + i, wi - alpha * zi, mask=live)
-    if tl.program_id(0) == 0:
+    if (tl.program_id(0) == 0) & go:
         tl.store(gamma_next, g)
         tl.store(alpha_next, alpha)
 
@@ -156,6 +164,14 @@ def halo_send_eager_kernel(comm, win, rank, epoch, w, send_index, table,
                            BLOCK: tl.constexpr):
     """Program i sends neighbour i its border values of w into the active
     ghost slot (epoch passed directly, no tick_kernel needed)."""
+    halo_send(comm, win, rank, epoch, w, send_index, table, send_area,
+              SEND_OFFSET, FLAGS, SIGNAL, BLOCK)
+
+
+@triton.jit
+def halo_send(comm, win, rank, epoch, w, send_index, table, send_area,
+              SEND_OFFSET: tl.constexpr, FLAGS: tl.constexpr,
+              SIGNAL: tl.constexpr, BLOCK: tl.constexpr):
     row = table + tl.program_id(0) * 5
     peer = tl.load(row)
     lsa = tl.load(row + 1)
@@ -183,6 +199,13 @@ def halo_wait_eager_kernel(comm, win, epoch, gin_target, table, neighbours,
                            remote, FLAGS: tl.constexpr, SIGNAL: tl.constexpr):
     """Wait until every neighbour's border values have arrived in the active
     ghost slot."""
+    halo_wait(comm, win, epoch, gin_target, table, neighbours, remote,
+              FLAGS, SIGNAL)
+
+
+@triton.jit
+def halo_wait(comm, win, epoch, gin_target, table, neighbours, remote,
+              FLAGS: tl.constexpr, SIGNAL: tl.constexpr):
     for i in range(neighbours):
         if tl.load(table + i * 5 + 1) >= 0:
             peer = tl.load(table + i * 5)
@@ -606,7 +629,7 @@ def solve(spmv: Spmv, b, tol, maxiter):
                 owned, gamma_delta[0:1], gamma_delta[1:2],
                 prev[k % 2][0:1], prev[k % 2][1:2],
                 prev[1 - k % 2][0:1], prev[1 - k % 2][1:2],
-                q, p, r, t, x, z, w, BLOCK=acg_kernels.BLOCK,
+                q, p, r, t, x, z, w, gamma_delta, BLOCK=acg_kernels.BLOCK,
                 num_warps=acg_kernels.NUM_WARPS)
             w_ready.record(stream)
         k += 1

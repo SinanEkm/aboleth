@@ -78,6 +78,8 @@ def assert_agrees(case, k, history, x, k0, history0, x0):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class OneRankTest(unittest.TestCase):
+    module = cg_pipelined
+
     @classmethod
     def setUpClass(cls):
         os.environ.update(MASTER_ADDR="127.0.0.1",
@@ -108,7 +110,7 @@ class OneRankTest(unittest.TestCase):
                                    ("poisson2d:64", 0.0, 100)):
             with self.subTest(spec=spec):
                 spmv, b = self.setup(spec)
-                x, k, history = cg_pipelined.solve(spmv, b, tol, maxiter)
+                x, k, history = self.module.solve(spmv, b, tol, maxiter)
                 x0, k0, history0 = reference(spec, tol, maxiter)
                 if tol == 0.0:
                     self.assertEqual(k, maxiter)
@@ -120,20 +122,20 @@ class OneRankTest(unittest.TestCase):
         # A second solve on the same Exchange (counters and channels carry
         # on) gives the same bits.
         spmv, b = self.setup("poisson3d:16")
-        x0, k0, h0 = cg_pipelined.solve(spmv, b, 1e-10, 300)
-        x, k, h = cg_pipelined.solve(spmv, b, 1e-10, 300)
+        x0, k0, h0 = self.module.solve(spmv, b, 1e-10, 300)
+        x, k, h = self.module.solve(spmv, b, 1e-10, 300)
         self.assertEqual(k, k0)
         self.assertTrue(torch.equal(h, h0))
         self.assertTrue(torch.equal(x, x0))
 
     def test_zero_rhs_and_exact_convergence(self):
         spmv, b = self.setup("poisson2d:2")
-        x, k, history = cg_pipelined.solve(spmv, torch.zeros_like(b), 1e-10,
+        x, k, history = self.module.solve(spmv, torch.zeros_like(b), 1e-10,
                                            20)
         self.assertEqual(k, 0)
         self.assertEqual(history.dtype, torch.float64)
         self.assertTrue(torch.all(x == 0.0))
-        x, k, history = cg_pipelined.solve(spmv, b, 0.0, 20)
+        x, k, history = self.module.solve(spmv, b, 0.0, 20)
         self.assertEqual(k, 20)
         self.assertTrue(torch.isfinite(x).all())
         self.assertLess((x - 1.0).abs().max().item(), 1e-12)
@@ -141,12 +143,14 @@ class OneRankTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.device_count() >= 2, "needs 2 GPUs")
 class SeveralRanksTest(unittest.TestCase):
+    script, solver = "cg_pipelined.py", "triton-acg-pipelined"
+
     def run_dist(self, ranks, spec, part_of, tol, maxiter, out):
         parts = out / "parts.mtx"
         write_partition(parts, part_of)
         command = [sys.executable, "-m", "torch.distributed.run",
                    "--standalone", f"--nproc-per-node={ranks}",
-                   str(HERE / "cg_pipelined.py"), spec, "--partition",
+                   str(HERE / self.script), spec, "--partition",
                    str(parts), "--tol", repr(tol), "--maxiter", str(maxiter),
                    "--warmup", "5", "--spmv-inner", str(CONFIG),
                    "--spmv-outer", str(CONFIG), "--out", str(out)]
@@ -164,7 +168,7 @@ class SeveralRanksTest(unittest.TestCase):
             result, x, history = self.run_dist(ranks, spec, part_of, tol,
                                                maxiter, pathlib.Path(out))
         self.assertTrue(result["converged"])
-        self.assertEqual(result["solver"], "triton-acg-pipelined")
+        self.assertEqual(result["solver"], self.solver)
         assert_agrees(self, result["iterations"], history, x, k0, history0,
                       x0)
         self.assertLess(result["true_relative_residual"], 2 * tol)
