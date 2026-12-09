@@ -25,6 +25,7 @@ communication moves to Aboleth, the compiler this repo is about.
 | — | NCCL GIN variant (`cg_gin.py`, `gin/`): GPU-initiated halo and reductions through NCCL's device API | done, asked for by the user: `RESULTS.md` sections 9 and 10, `NOTES.md`. Correct to 32 GPUs; after the section 10 changes (hierarchical `putValue` reductions, overlapped host sync) 15% faster than aCG on Serena at 32 H100s, within 2% on Bump, 10% slower on Queen |
 | — | Pipelined CG (`cg_pipelined.py`): aCG's `--solver acg-pipelined` with NCCL GIN communication, no CUDA graph | done, asked for by the user: `RESULTS.md` section 11. Correct to 32 GPUs against aCG's pipelined solver; as fast on 1 GPU; CPU-bound at about 175–215 µs from 16 H100s on, 1.23–1.66× slower than aCG's pipelined solver on 32 (after the v2 eager fixes) |
 | — | Pipelined CG with CUDA graphs (`cg_pipelined_graph.py`): each pass of `cg_pipelined.py` replayed as a graph, convergence test on the GPU | done, asked for by the user: `RESULTS.md` section 12. Same bits as the eager solver; faster than aCG's pipelined solver at every point (0–8% on 1–4 GPUs, 9–25% on 16–32 H100s; 85.4 / 106.8 / 138.8 µs against 113.9 / 127.0 / 171.4 on 32) |
+| — | Profiles of the pipelined solvers, and aCG with three streams (`--comm nccl-split`) | done, asked for by the user: `RESULTS.md` section 12 (2026-12-09). Triton wins because aCG's 2-stream loop runs its allreduce on the compute stream before the SpMV; the artifact's 3-stream PCG overlaps it but its host sync idles the GPU. Traces in `~/matrices/<m>/profile-pipelined/` |
 | 3 | comparison and benchmark harness against aCG, with per-phase timings | **next; needs the user's go-ahead** |
 | 4 | optimizations (see below), then Aboleth | not started |
 
@@ -45,7 +46,9 @@ The user's decisions (2026-11-26):
 Phases 0–2, the graph and GIN variants were merged to `main` in PR #4
 (commit `1665886` and before); section 10's results are on `main`.
 `cg_pipelined.py` is committed on `main` (`0691e6a`, not pushed);
-`cg_pipelined_graph.py` is not committed yet. Commit and push only when the
+`cg_pipelined_graph.py` is on `main` too (`8967ed3`, not pushed); the
+2-/3-stream comparison and profiles (`mn5/pipelined_compare.sbatch`,
+`profiling/pipelined_profile.py`) are not committed yet. Commit and push only when the
 user asks, and commit straight to `main` (no new branch) unless the user
 says otherwise.
 
@@ -113,6 +116,10 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
   pipelined runs against it are in `<m>/triton-mgpu/`
   (`np{N}-fixed-pipelined*`, and `np{N}-fixed-pipelined-graph*` for the
   graph version). Loading Queen's `.mtx` for 1 GPU takes about 18 minutes.
+- `<m>/profile-pipelined/np{4,16,32}/`: Nsight Systems reports of the
+  pipelined solvers (see RESULTS.md section 12), one per rank, with
+  `summary.txt`; np32 has the `.nsys-rep` files only (the SQLite exports
+  are on MareNostrum 5).
 - `<m>/<m>-fixed-10000/`, `*-compare-3way*`, and
   `~/matrices/{fixed-10000-*,compare-*-3way*}.json`: the earlier single-GPU
   comparisons (aCG against `triton` and `triton-acg`).
@@ -139,6 +146,8 @@ The matrices and outputs live under `~/matrices/`, not in the repo:
 | `cg_pipelined.py` | aCG's pipelined CG (`--solver acg-pipelined`): one reduction of (r·r, w·r) per pass, the fused six-vector update in one kernel (its γ_prev/α_prev alternate between two slot pairs, since Triton has no grid sync), cg_gin's halo and pair versions of its reductions (`allreduce2_*`). Issued kernel by kernel, no CUDA graph. The halo of w waits for the pass's reduction (a put has no matching receive; see the docstring). Reuses `cg_dist.main`. |
 | `test_cg_pipelined.py` | `cg_pipelined.py` against a PyTorch transcription of aCG's pipelined CG: 1 rank in process; 2, 3, 4 ranks under torchrun. |
 | `cg_pipelined_graph.py` | `cg_pipelined.py` with each pass a CUDA graph (two, for even and odd passes, since ghost slots, channels and the γ_prev/α_prev pairs alternate). A `check_kernel` makes the convergence test on the GPU and the update skips itself once it says stop; halo epochs come from device counters. Leaves the shared `Exchange` where an eager solve would. |
+| `mn5/pipelined_compare.sbatch` | On MN5, one job per GPU count: baseline aCG pipelined (2-stream), the SC'26 artifact's pipelined PCG with `--comm nccl` and `--comm nccl-split` (3-stream), and `cg_pipelined_graph.py`; 10,000-iteration timings and 500-iteration Nsight traces. The artifact binary needs its own environment (NVHPC 25.5 HPC-X module, `~/pkgs` libraries), set in a subshell; it exits 1 on some ranks without writing x (a stale `cudaGetLastError()`), so the script masks its exit status. |
+| `profiling/pipelined_profile.py` | Per-iteration breakdown of those traces (front, SpMV, tail, GPU idle, kernel time by category, host blocking), and `--timeline` for one iteration of one rank. |
 | `test_cg_pipelined_graph.py` | `test_cg_pipelined`'s tests on the graph solver, plus bit-for-bit equality with `cg_pipelined.py` on 1 and 4 ranks. |
 | `mn5/check_pipelined.sbatch` | `cg_pipelined.py` across nodes (64³ Poisson, slabs and scattered) against that reference; on one node it runs `test_cg_pipelined`, `test_cg_pipelined_graph` and `test_cg_gin` first; `PROGRAM=cg_pipelined_graph.py` checks the graph version. `mn5/scaling.sbatch` takes `ACG_SOLVER=acg-pipelined` and `PROGRAM=cg_pipelined.py`. |
 | `NOTES.md` | Questions and answers along the way (why Triton's NCCL calls cost more, how to cut that cost, NCCL GIN on both machines). |

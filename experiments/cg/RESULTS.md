@@ -2,7 +2,7 @@
 
 Every measurement made so far in `experiments/cg/`, with what each one shows.
 aCG's CUDA CG (`acg-cuda --solver acg`) is the baseline throughout. For the
-plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-12-08 (section 10: MareNostrum 5 re-run after GIN/graph fixes and optimizations; section 11: pipelined CG with NCCL GIN, before and after eager optimizations, against aCG's pipelined solver; section 12: the same pipelined CG with CUDA graphs).
+plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-12-08 (section 10: MareNostrum 5 re-run after GIN/graph fixes and optimizations; section 11: pipelined CG with NCCL GIN, before and after eager optimizations, against aCG's pipelined solver; section 12: the same pipelined CG with CUDA graphs, against aCG with two and three streams, with profiles; updated 2026-12-09).
 
 ## Summary
 
@@ -78,6 +78,18 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
   85.4 / 106.8 / 138.8 µs per iteration (Serena / Bump / Queen) against
   aCG pipelined's 113.9 / 127.0 / 171.4, and scales 8.0× / 12.6× / 22.5×.
   It is the fastest Triton CG so far.
+- **Why it beats aCG, and aCG with three streams** (section 12, profiles):
+  aCG's pipelined solver ("2-stream", `--comm nccl`) issues its allreduce
+  on the compute stream ahead of the SpMV, so the reduction pipelined CG
+  is meant to hide is not hidden: 83 µs per iteration before the SpMV can
+  start on 32 GPUs, against 36 for Triton, whose reduction runs on its
+  own stream alongside q = A w. aCG's SpMV and update kernels are faster
+  than Triton's. The SC'26 artifact's 3-stream aCG (`--comm nccl-split`,
+  only in its pipelined PCG) overlaps the allreduce and is 1.13–1.31×
+  faster than with two streams from 16 GPUs on. Its host still blocks the
+  GPU before the outer SpMV, though, and that solver does more work per
+  iteration, so it stays slower than the baseline's 2-stream pipelined CG,
+  and Triton is 1.3–1.6× faster than it on 16 and 32 GPUs.
 
 ### Side-by-side summary: aCG vs Triton (µs/iter, 10,000 iterations)
 
@@ -1343,7 +1355,7 @@ below is recomputed from x, so it is of iteration n).
 
 ### Time per iteration, 4 A100s (10,000 iterations)
 
-| Matrix | GPUs | aCG pipelined | Triton pipelined | Triton / aCG | aCG standard (section 3) |
+| Matrix | GPUs | aCG pipelined, 2-stream | Triton pipelined | Triton / aCG | aCG standard (section 3) |
 |---|---:|---:|---:|---:|---:|
 | Serena | 1 | 872.2 | 864.2 | 0.99× | 823.7 |
 | Serena | 2 | 474.6 | 520.7 | 1.10× | 478.0 |
@@ -1357,7 +1369,7 @@ below is recomputed from x, so it is of iteration n).
 
 ### Time per iteration, MareNostrum 5 H100s (10,000 iterations)
 
-| Matrix | GPUs | aCG pipelined | Triton pipelined | Triton / aCG | aCG speedup | Triton speedup | aCG standard | Triton GIN v2 w/Graphs (section 10) |
+| Matrix | GPUs | aCG pipelined, 2-stream | Triton pipelined | Triton / aCG | aCG speedup | Triton speedup | aCG standard | Triton GIN v2 w/Graphs (section 10) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Serena | 1 | 692.0 | 693.0 | 1.00× | 1.00 | 1.00 | 644.4 | 648.8 |
 | Serena | 4 | 195.3 | 219.8 | 1.13× | 3.54 | 3.15 | 205.2 | 210.6 |
@@ -1482,7 +1494,7 @@ yet, `cg_pipelined.py` was updated with six fixes:
 
 #### Time per iteration, 4 A100s: v1 vs v2 vs aCG pipelined (10,000 iterations, µs/iter)
 
-| Matrix | GPUs | aCG pipelined | Triton pipelined v1 | **Triton pipelined v2** | v2 − v1 | v2 / aCG | `x_vs_acg` (v2) |
+| Matrix | GPUs | aCG pipelined, 2-stream | Triton pipelined v1 | **Triton pipelined v2** | v2 − v1 | v2 / aCG | `x_vs_acg` (v2) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Serena | 1 | 872.2 | 864.2 | **854.8** | −9.4 | **0.98×** | 1.75e-5 |
 | Serena | 2 | 474.6 | 520.7 | 514.3 | −6.4 | 1.08× | 6.98e-6 |
@@ -1497,7 +1509,7 @@ yet, `cg_pipelined.py` was updated with six fixes:
 
 #### Time per iteration, MareNostrum 5 H100s: v1 vs v2 vs aCG pipelined (10,000 iterations, µs/iter)
 
-| Matrix | GPUs | aCG pipelined | Triton pipelined v1 | **Triton pipelined v2** | v2 − v1 | v2 / aCG | v2 speedup | Triton GIN w/Graphs (sec 10) |
+| Matrix | GPUs | aCG pipelined, 2-stream | Triton pipelined v1 | **Triton pipelined v2** | v2 − v1 | v2 / aCG | v2 speedup | Triton GIN w/Graphs (sec 10) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Serena | 1 | 692.0 | 693.0 | **687.7** | −5.3 | **0.99×** | 1.00 | 648.8 |
 | Serena | 4 | 195.3 | 219.8 | 237.9 | +18.1 | 1.22× | 2.89 | 210.6 |
@@ -1645,7 +1657,7 @@ aCG pipelined was rerun in each job (jobs `49890606` (1 GPU), `49890733`
 within 0.5% of section 11's except on 32 GPUs: Serena 113.9 against 108.2
 µs, Queen 171.4 against 173.7.
 
-| Matrix | GPUs | aCG pipelined | **Triton pipelined, graphs** | graphs / aCG | aCG speedup | graphs speedup | Triton pipelined, eager (section 11 v2) | Triton GIN v2 w/Graphs (section 10) |
+| Matrix | GPUs | aCG pipelined, 2-stream | **Triton pipelined, graphs** | graphs / aCG | aCG speedup | graphs speedup | Triton pipelined, eager (section 11 v2) | Triton GIN v2 w/Graphs (section 10) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Serena | 1 | 691.5 | **686.5** | **0.99×** | 1.00 | 1.00 | 687.7 | 648.8 |
 | Serena | 4 | 195.4 | **193.2** | **0.99×** | 3.54 | 3.55 | 237.9 | 210.6 |
@@ -1662,7 +1674,7 @@ within 0.5% of section 11's except on 32 GPUs: Serena 113.9 against 108.2
 
 ### Time per iteration, 4 A100s (10,000 iterations)
 
-| Matrix | GPUs | aCG pipelined | **Triton pipelined, graphs** | graphs / aCG | Triton pipelined, eager (section 11 v2) |
+| Matrix | GPUs | aCG pipelined, 2-stream | **Triton pipelined, graphs** | graphs / aCG | Triton pipelined, eager (section 11 v2) |
 |---|---:|---:|---:|---:|---:|
 | Serena | 1 | 872.2 | **849.7** | **0.97×** | 854.8 |
 | Serena | 2 | 474.6 | **445.2** | **0.94×** | 514.3 |
@@ -1700,6 +1712,196 @@ within 0.5% of section 11's except on 32 GPUs: Serena 113.9 against 108.2
    queues a graph. On 1 GPU, with no communication, the two are within
    1–4% on H100s.
 
+### aCG with two and three streams (2026-12-09)
+
+"2-stream" in the tables of sections 11 and 12 is aCG run with
+`--comm nccl`: one stream for compute (the dots, the NCCL allreduce, the
+SpMV and the update) and one that copies γ to the host, plus aCG's halo
+stream. "3-stream" is `--comm nccl-split`, which adds a stream and a split
+NCCL communicator for the allreduce, so that the allreduce can overlap the
+SpMV.
+
+`--comm nccl-split` exists only in the newer aCG of the SC'26 artifact
+(`sc26-artifact-v4` on MareNostrum 5, aCG commit `5ff8adb`), and there
+only in its pipelined *preconditioned* CG (`--solver
+acg-pipelined-preconditioned`). The baseline aCG has neither. So the
+3-stream column is that solver with `--preconditioner 0` (no
+preconditioner) and the artifact's settings for its PIPE-PCG-nccl-split
+runs (`--allreduce-cta 1 --p2p-cta 8`). The table also has the same
+solver with `--comm nccl` (2-stream), so that the effect of the third
+stream is measured on one solver.
+
+All four ran in one job per GPU count, on the same nodes, 10,000
+iterations (`mn5/pipelined_compare.sbatch`; jobs `49914248` (1 GPU),
+`49914726` (4), `49915362` (16, 4 nodes) and `49916494` (32, 8 nodes)).
+µs per iteration:
+
+| Matrix | GPUs | aCG pipelined, 2-stream | aCG pipelined PCG, 2-stream | aCG pipelined PCG, 3-stream | PCG 2-stream / 3-stream | **Triton pipelined, graphs** | Triton / aCG pipelined 2-stream | Triton / aCG PCG 3-stream |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Serena | 1 | 691.5 | 792.8 | 787.1 | 1.01× | **686.7** | 0.99× | 0.87× |
+| Serena | 4 | 195.8 | 279.4 | 259.1 | 1.08× | **190.1** | 0.97× | 0.73× |
+| Serena | 16 | 114.8 | 183.4 | 139.5 | 1.31× | **86.8** | 0.76× | 0.62× |
+| Serena | 32 | 117.4 | 181.3 | 141.7 | 1.28× | **90.3** | 0.77× | 0.64× |
+| Bump_2911 | 1 | 1402.6 | 1577.9 | 1565.9 | 1.01× | **1350.1** | 0.96× | 0.86× |
+| Bump_2911 | 4 | 366.8 | 462.8 | 433.8 | 1.07× | **363.5** | 0.99× | 0.84× |
+| Bump_2911 | 16 | 148.8 | 226.1 | 184.7 | 1.22× | **117.3** | 0.79× | 0.64× |
+| Bump_2911 | 32 | 130.9 | 201.5 | 158.3 | 1.27× | **110.8** | 0.85× | 0.70× |
+| Queen_4147 | 1 | 3154.2 | 3391.8 | 3371.3 | 1.01× | **3117.2** | 0.99× | 0.92× |
+| Queen_4147 | 4 | 812.2 | 918.6 | 906.9 | 1.01× | **794.7** | 0.98× | 0.88× |
+| Queen_4147 | 16 | 245.4 | 328.0 | 290.6 | 1.13× | **227.3** | 0.93× | 0.78× |
+| Queen_4147 | 32 | 173.8 | 247.9 | 193.6 | 1.28× | **132.3** | 0.76× | 0.68× |
+
+- **Correctness of the artifact's runs.** Its `acg-cuda` ends the solve
+  with `cudaGetLastError()`, which on some ranks returns a leftover CUDA
+  error. Those ranks report a CUDA error ("no error" as the text), exit 1
+  and skip writing x, so its x could not be compared. Its final relative
+  residuals are those of the baseline's pipelined CG on the same matrix
+  and GPUs (Serena 1.3–1.6e-6 against 1.4–1.8e-6; Bump 2.9–5.7e-2
+  against 2.5–3.8e-2; Queen 6.3–9.4e-2 against 6.5–7.9e-2), as expected of
+  an unpreconditioned pipelined CG in rounding. On 1 GPU, 3-stream reports
+  an initial residual of 0, but its final residual matches 2-stream's.
+  The job script keeps every rank's exit status at 0 so that mpirun does
+  not kill the other ranks (and their profiles).
+- **The third stream helps from 16 GPUs on:** 1.13–1.31× over the same
+  solver with two streams, 1.01–1.08× on 1 and 4 GPUs.
+- **The artifact's pipelined PCG does more work per iteration** than the
+  baseline's pipelined CG: an identity "preconditioner" copy, a
+  `csr_partition_kernel` before each SpMV, and a larger fused update (25
+  against 13 µs on 4 GPUs for Serena). So even with three streams it is
+  slower than the baseline's 2-stream pipelined CG at every point (by
+  11–24% on 16 and 32 GPUs), and Triton's graph version is 1.1–1.6×
+  faster than it.
+- The baseline's times are within 3% of the section 12 runs, which were on
+  other nodes, and Triton's within 6% (Serena on 32 GPUs: 90.3 against
+  85.4 µs).
+
+### Profiles: why the Triton version is faster than aCG (2026-12-09)
+
+The same jobs took Nsight Systems traces of 500 iterations on 4, 16 and
+32 GPUs, one report per rank:
+- **aCG**, both builds: CUDA, NVTX and OS-runtime tracing.
+- **Triton**, twice: with each CUDA-graph node traced (`triton-nodes`,
+  which shows the kernels but adds up to about 20 µs per iteration), and
+  with whole graphs traced (`triton-graphs`, within 7% of the untraced
+  run, except Bump on 32 GPUs at 12%).
+
+`profiling/pipelined_profile.py` splits each trace into iterations at the
+fused update and averages the middle 400 over ranks:
+
+| Serena, µs per iteration (mean over ranks) | aCG 2-stream, 4 GPUs | Triton, 4 GPUs | aCG 2-stream, 32 GPUs | aCG PCG 3-stream, 32 GPUs | Triton, 32 GPUs |
+|---|---:|---:|---:|---:|---:|
+| iteration (traced) | 207.5 | 197.3 | 155.3 | 232.5 | 110.2 (graph-level trace: 95.1) |
+| **front**: update's end to the SpMV's start | **40.9** | 12.3 | **82.6** | 84.6 | 36.4 |
+| SpMV: first SpMV kernel's start to the last one's end | 152.3 | 167.7 | 65.6 | 126.3 | 29.4 |
+| tail: last SpMV's end to the update's end | 14.3 | 17.4 | 7.1 | 21.6 | 44.4 |
+| GPU idle | 22.2 | 5.5 | 27.4 | 84.6 | 26.5 |
+| kernels: SpMV | 148.5 | 158.1 | 26.4 | 32.5 | 16.7 |
+| kernels: halo | 65.2 | 58.9 | 53.2 | 97.1 | 22.0 |
+| kernels: allreduce | 9.1 | 111.9 | 55.3 | 89.4 | 67.6 |
+| kernels: dots | 12.8 | 5.5 | 7.6 | 7.8 | 4.2 |
+| kernels: update | 13.0 | 16.9 | 5.8 | 6.7 | 3.3 |
+| host blocked in CUDA synchronize calls | 130.2 | 0 (spins on pinned memory) | 59.8 | 51.5 | 0 |
+| CUDA launch calls | 13 | 1 (graph) | 13 | 15 | 1 (graph) |
+
+(Kernel times are summed per category, and kernels on different streams
+overlap, so they can add up to more than the iteration. Triton's
+allreduce kernel spins until the other ranks' values arrive, so its time
+includes waiting. Tracing slows aCG more than Triton, because aCG makes
+about 46 CUDA calls per iteration against Triton's one: on 32 GPUs aCG
+takes 155 µs traced against 117 untraced, Triton 95–110 against 90.)
+
+One iteration on rank 5 of 32 (Serena), times in µs from the previous
+update's end:
+
+```
+aCG pipelined, 2-stream (141.6 us traced)
+    3.3 -  16.6  dot, reduce, dot, reduce                (compute stream)
+   19.7 -  88.6  NCCL AllReduce (tree, 32 ranks)  69.0   (compute stream)
+   94.4 - 119.8  NCCL SendRecv, halo of w         25.4   (halo stream)
+   96.8 - 115.0  inner SpMV                       18.2   (compute stream)
+  129.6 - 134.0  outer SpMV                        4.4
+  135.3 - 141.6  fused update                      6.4
+  host: cudaStreamSynchronize 48.0 - 108.3, waiting for gamma
+
+Triton pipelined, graphs (98.0 us traced with graph nodes)
+    0.0 -  34.2  GPU idle: the host launches this pass's graph (17 us call)
+                 after it has seen the previous pass's gamma
+   35.6 -  45.7  halo_send_kernel                 10.1   (side stream)
+   35.8 -  40.4  dot2, reduce2
+   40.9 -  91.6  allreduce2_hierarchical_kernel   50.8   (reduce stream)
+   41.0 -  64.0  inner SpMV, halo wait, outer SpMV       (main stream)
+   91.9 -  94.4  check_kernel
+   94.7 -  98.0  fused update
+```
+
+**Why Triton is faster.**
+
+1. **aCG's allreduce does not overlap the SpMV.** In aCG's pipelined loop
+   (`acg/cgcuda.c`, `acgsolvercuda_solve_pipelined`), the allreduce of
+   (γ, δ) is issued on the compute stream (line 1697), and q = A w on the
+   same stream after it (line 1724). So the two dots, their reductions and
+   the allreduce run *before* the SpMV can start. That is the 40.9 µs
+   "front" on 4 GPUs, where the allreduce is 9 µs over NVLink. It grows to
+   82.6 µs on 32 GPUs, where the NCCL allreduce of 16 bytes across 8 nodes
+   takes 55–70 µs. Pipelined CG exists to hide that reduction behind the
+   SpMV, and with two streams aCG does not hide it. In the Triton version
+   the reduction is a kernel on its own stream (`reducestream`), which
+   starts right after the dots and runs alongside q = A w and the halo.
+   Its front on 4 GPUs is 12 µs.
+2. **Fewer, cheaper launches and no host round trip on the GPU's path.**
+   aCG issues 13 launches per iteration (4 for the two dots) with gaps of
+   1–3 µs between them, and its update waits for the host. The host
+   blocks in `cudaStreamSynchronize` until γ arrives, then launches the
+   cooperative update kernel. Triton replays one graph: its dots are fused
+   into two kernels, and the convergence test and the update run on the
+   GPU.
+3. **A cheaper halo across nodes.** Triton's halo is one kernel per
+   neighbour that writes straight into the neighbours' ghost slots, then
+   one wait: 10 + 4 µs on 32 GPUs, against 25 µs for NCCL's SendRecv plus
+   packing and unpacking.
+
+**The third stream is aCG's fix for (1), but its host still blocks the
+GPU.** In the artifact's 3-stream pipelined PCG, the allreduce runs on its
+own stream alongside the inner SpMV, and that is where its 1.13–1.31× over
+two streams comes from. Two things lose it again:
+- **Host sync before the outer SpMV.** The host blocks in
+  `cudaStreamSynchronize` for γ (121 µs on rank 5 at 32 GPUs) and makes a
+  synchronous `cudaMemcpy` before it launches the outer SpMV and the
+  update. So the GPU is idle 85 µs per iteration, waiting for the host.
+- **Slower halo.** Its NCCL SendRecv takes about twice as long (58 µs)
+  when it runs alongside the allreduce.
+
+**Kernel by kernel, aCG is faster.** On 4 GPUs cuSPARSE's SpMV takes 148.5
+µs per iteration against Triton's 158.1, and aCG's fused update 13.0 µs
+against 16.9. Triton wins by overlapping the reduction with the SpMV, not
+by faster kernels. That is why it gains little on 1 and 4 GPUs (1–4%),
+where the reduction is short, and 7–24% on 16 and 32, where it takes
+about as long as the SpMV or longer.
+
+**What still costs Triton time on 32 GPUs.** The GPU waits about 34 µs at
+the start of each pass. The host replays the next pass only after it has
+seen this pass's γ, and γ now reaches the host only at the end of the
+pass, because the reduction is the longest part. The next replay's launch
+(17 µs) and the GPU's start-up are then exposed. Since the update does
+nothing once stop is set, the host could replay one pass ahead without
+waiting, which would hide this (not tried). The tail (44 µs) is the update
+waiting for the reduction, which takes 51 µs against the SpMV's 23.
+
+**Where the traces are.** In `~/matrices/<m>/profile-pipelined/np{4,16,32}/`,
+one report per rank:
+- `acg-2s.<rank>`: baseline aCG, 2-stream.
+- `acgpcg-{2s,3s}.<rank>`: the artifact's PCG.
+- `triton-nodes.<rank>` and `triton-graphs.<rank>`: Triton, traced by graph
+  node and by whole graph.
+
+Each `.nsys-rep` opens in the Nsight Systems GUI. The 4 and 16 GPU
+directories also hold the SQLite exports; the 32 GPU ones (10 GB) are on
+MareNostrum 5, next to the reports in
+`results/<m>/np32/profile-pipelined/`. Each directory has `summary.txt`,
+the output of `profiling/pipelined_profile.py`. For a single iteration of
+one rank:
+`python profiling/pipelined_profile.py <dir> --timeline acg-2s 5`.
+
 **Reproduce.** Locally: `torchrun --standalone --nproc-per-node N
 cg_pipelined_graph.py <parts dir, or the .mtx for 1 GPU> --b <b.mtx> --tol 0
 --maxiter 10000 --acg-x <aCG pipelined x> --out <dir>`. Tests:
@@ -1728,7 +1930,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | Profiles (section 6) | `~/matrices/Bump_2911/profile/` (Nsight Systems traces of both solvers, aCG's log) |
 | CUDA-graph variant (section 8) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/` and `.log`; MareNostrum 5: `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/triton-graph/` and `triton-graph.log` |
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
-| Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/` |
+| Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/`; 2-/3-stream comparison (2026-12-09): `results/<m>/np{1,4,16,32}/{acg-2s,acgpcg-2s,acgpcg-3s}.log`, `acg-2s-x.mtx`, `triton-pipelined-graph-c/`, jobs `49914248`, `49914726`, `49915362`, `49916494`; profiles in `results/<m>/np{4,16,32}/profile-pipelined/` and copied to `~/matrices/<m>/profile-pipelined/np{4,16,32}/` (np32 without the SQLite exports) |
 | MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |
 
 Commands are in `HANDOFF.md` (aCG under `mpirun`; Triton with
