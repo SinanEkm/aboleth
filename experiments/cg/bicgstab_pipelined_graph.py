@@ -23,18 +23,22 @@ import cg_dist
 from bicgstab_pipelined import close_exchanges
 
 
-def solve(spmv, b, tol, maxiter):
-    return bicgstab_pipelined.solve(spmv, b, tol, maxiter, graph=True)
+def solve(spmv, b, tol, maxiter, **replacement):
+    """bicgstab_pipelined.solve with graph=True (and its rr_period and
+    rr_maxit)."""
+    return bicgstab_pipelined.solve(spmv, b, tol, maxiter, graph=True,
+                                    **replacement)
 
 
 def warmup(spmv, b, tol, maxiter):
     """Compile the kernels and connect NCCL kernel by kernel, then capture
-    and replay, outside the timed solve."""
-    bicgstab_pipelined.solve(spmv, b, tol, maxiter)
-    solve(spmv, b, tol, 2)
+    and replay (with a replacement), outside the timed solve."""
+    bicgstab_pipelined.warmup(spmv, b, tol, maxiter)
+    bicgstab_pipelined.solve(spmv, b, tol, 3, graph=True, rr_period=1,
+                             rr_maxit=2)
 
 
 if __name__ == "__main__":
     sys.exit(cg_dist.main(solve=solve, warmup=warmup,
-                          solver="triton-acg-pipelined-bicgstab-graph",
+                          solver=bicgstab_pipelined.solver_name(graph=True),
                           cleanup=close_exchanges))

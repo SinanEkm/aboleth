@@ -8,10 +8,12 @@ kernel by kernel, or with graph=True replayed as CUDA graphs
         ~/matrices/Serena/parts/Serena-parts4 \\
         --b ~/matrices/Serena/Serena-fixed-10000/b.mtx --tol 1e-9 --out DIR
 
-Follows the SC'26 aCG's pipelined BiCGStab (Cools & Vanroose, 2017;
-`acg-cuda --solver acg-pipelined-bicgstab`, acgsolvercuda_solve_pipelined_
-bicgstab in acg/cgcuda.c and the acgsolvercuda_pipelined_bicgstab_* kernels
-in acg/cg-kernels-cuda.cu, aCG commit 5ff8adb). Setup, from x0 = 0:
+Follows the SC'26 aCG's pipelined BiCGStab with residual replacement
+(Cools & Vanroose, 2017; `acg-cuda --solver acg-pipelined-bicgstab-rr`,
+acgsolvercuda_solve_pipelined_bicgstab_rr in acg/cgcuda.c and the
+acgsolvercuda_pipelined_bicgstab_* kernels in acg/cg-kernels-cuda.cu, aCG
+commit 5ff8adb). With ACG_BICGSTAB_RR_PERIOD=0 in the environment it is
+aCG's plain `acg-pipelined-bicgstab`. Setup, from x0 = 0:
 
   bb = b.b (allreduced, as aCG does; not used)
   r = b,  r^ = r,  w = A r,  t = A w
@@ -37,6 +39,13 @@ and then, for k = 0, 1, ..., maxiter - 1 (aCG's steps):
   alpha = r^.r / (r^.w + beta r^.s - beta omega r^.z),  rho = r^.r
   stop if sqrt(r.r) < tol sqrt(r_0.r_0); with tol > 0 also on aCG's
   breakdown test (r.r not finite, omega or the old rho zero or not finite)
+  residual replacement (-rr, from PETSc's KSPPIPEBCGS), after iteration k
+  when k > 0, k % 100 == 0 and k < 1001 (aCG's compile-time defaults,
+  ACG_BICGSTAB_RR_PERIOD and ACG_BICGSTAB_RR_MAXIT, which the environment
+  variables of those names override here): the vectors the recurrences
+  carry, recomputed from x and p with six SpMVs,
+      r = b - A x, w = A r, t = A w, s = A p, z = A s, v = A z
+  (alpha, beta, rho and omega are kept)
 
 The test is made after the update, so the iteration count is the number of
 updates, and history holds r_0.r_0 and then r.r after each iteration.
@@ -67,6 +76,12 @@ makes after its v = A z; and its next w only after the next R1, which
 each rank makes after its t = A w. The two reductions use channels A and B
 in turn for the same reason.
 
+The replacement's SpMVs send the halos of x, r, p and s through z's window
+region (z and w are recomputed anyway), each followed by a one-value
+allreduce: with no reduction in between, a rank could otherwise put the
+next halo into ghosts its neighbour is still reading. It is a third CUDA
+graph in the graph version.
+
 A zero right-hand side stops before the first iteration (aCG would divide
 by zero and stop on its breakdown test).
 """
@@ -74,6 +89,7 @@ by zero and stop on its breakdown test).
 from __future__ import annotations
 
 import math
+import os
 import pathlib
 import sys
 
@@ -98,6 +114,12 @@ from cg_gin import COLUMNS, SEND_BLOCK, tick_kernel  # noqa: E402
 # B, and iterations made in this solve.
 HALO_Z, CHANNEL_A, CHANNEL_B, HALO_W, PASSES = range(5)
 LANES = 8  # reduction slots are 8 doubles (64 bytes); up to 8 values
+# Residual replacement, as aCG's acg-pipelined-bicgstab-rr with its
+# compile-time defaults (and the SC'26 artifact's build): after iteration
+# k (0-based) with k > 0, k % RR_PERIOD == 0 and k < RR_MAXIT. A period of
+# 0 is aCG's plain acg-pipelined-bicgstab; RR_MAXIT <= 0 removes the cap.
+RR_PERIOD = int(os.environ.get("ACG_BICGSTAB_RR_PERIOD", 100))
+RR_MAXIT = int(os.environ.get("ACG_BICGSTAB_RR_MAXIT", 1001))
 R2_VALUES = 5  # r^.r, r^.w, r^.s, r^.z, r.r
 # The same counter indices for use inside kernels.
 K_HALO_Z, K_HALO_W, K_PASSES = (tl.constexpr(c) for c in (HALO_Z, HALO_W,
@@ -520,11 +542,21 @@ def close_exchanges() -> None:
         ex.close()
 
 
-def solve(spmv: Spmv, b, tol, maxiter, graph=False):
+def replaces(k: int, period: int, maxit: int) -> bool:
+    """Whether aCG's -rr replaces the residual after iteration k (0-based)."""
+    return period > 0 and k > 0 and k % period == 0 and (maxit <= 0
+                                                          or k < maxit)
+
+
+def solve(spmv: Spmv, b, tol, maxiter, graph=False, rr_period=None,
+          rr_maxit=None):
     """Pipelined BiCGStab from x0 = 0; returns (x[:owned], iterations,
     history) as cg_dist.solve does, history being r_0.r_0 and then r.r
     after each iteration. With graph=True each iteration is a CUDA graph
-    replay (the graphs are captured here, inside the timed solve)."""
+    replay (the graphs are captured here, inside the timed solve).
+    rr_period and rr_maxit default to RR_PERIOD and RR_MAXIT."""
+    rr_period = RR_PERIOD if rr_period is None else rr_period
+    rr_maxit = RR_MAXIT if rr_maxit is None else rr_maxit
     part = spmv.part
     owned = part.owned
     device = b.device
@@ -555,6 +587,7 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=False):
     r2 = scalars[8:16]
     host_values = torch.empty(3, dtype=torch.float64, pin_memory=True)
     host_passes = torch.zeros(1, dtype=torch.int64, pin_memory=True)
+    barrier = torch.zeros(1, dtype=torch.float64, device=device)
 
     def send(which: int, ready, sent):
         ready.record(torch.cuda.current_stream())
@@ -648,15 +681,61 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=False):
             stream.wait_event(z_sent)
             stream.wait_event(w_sent)
 
-    replays = [lambda: one_iteration(0), lambda: one_iteration(1)]
+    def through_z(src, out):
+        """out = A src, src's halo sent through z's window region. Then a
+        one-value allreduce, so that no rank sends the next halo into z's
+        ghosts before every neighbour has read these (a put has no
+        matching receive); the allreduces alternate between channels A
+        and B, as R1 and R2 do."""
+        zv.copy_(src)
+        if ex.neighbours:
+            tick_kernel[(1,)](counters, CHANNEL=HALO_Z)
+            send(0, z_ready, z_sent)
+        apply(0, out)
+        if ex.neighbours:
+            torch.cuda.current_stream().wait_event(z_sent)
+        ex.allreduce(barrier, channels.pop(0), 1)  # on every rank
+
+    def replace():
+        """aCG's -rr residual replacement (from PETSc's KSPPIPEBCGS):
+        r = b - A x, w = A r, t = A w, s = A p, z = A s, v = A z, from the
+        primary x and p. z's and w's window regions hold the SpMV operands,
+        since both vectors are recomputed here; q, which the next iteration
+        overwrites, takes z = A s, which then goes into z's region as the
+        operand of v = A z and stays there. Six allreduces in all,
+        alternating A, B, ..., B after R2's B, so that R1 and R2 keep their
+        channels."""
+        nonlocal channels
+        stream = torch.cuda.current_stream()
+        channels = [CHANNEL_A, CHANNEL_B] * 3
+        with nvtx("replace"):
+            through_z(x, r)
+            torch.sub(b, r, out=r)
+            through_z(r, wv)
+            if ex.neighbours:
+                tick_kernel[(1,)](counters, CHANNEL=HALO_W)
+                send(1, w_ready, w_sent)
+            apply(1, t)
+            if ex.neighbours:
+                stream.wait_event(w_sent)
+            ex.allreduce(barrier, channels.pop(0), 1)
+            through_z(p, s)
+            through_z(s, q)  # q = z = A s
+            through_z(q, v)  # z's region = z, v = A z
+
+    channels = []
+    replays = [lambda: one_iteration(0), lambda: one_iteration(1), replace]
     if graph:
         torch.cuda.synchronize(device)
-        for parity in range(min(2, maxiter)):
+        steps = [0, 1][:min(2, maxiter)]
+        if any(replaces(k, rr_period, rr_maxit) for k in range(maxiter)):
+            steps.append(2)
+        for step in steps:
             g = torch.cuda.CUDAGraph()
             with nvtx("capture"):
                 with torch.cuda.graph(g, capture_error_mode="thread_local"):
-                    one_iteration(parity)
-            replays[parity] = g.replay
+                    replays[step]()
+            replays[step] = g.replay
 
     threshold = tol * math.sqrt(rr0)
     k = 0
@@ -676,17 +755,24 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=False):
             if not (math.isfinite(norm) and math.isfinite(omega)
                     and math.isfinite(rho) and omega != 0.0 and rho != 0.0):
                 break  # aCG's breakdown test
+        if replaces(k - 1, rr_period, rr_maxit):  # as aCG, also after the last
+            replays[2]()
 
     torch.cuda.synchronize(device)
     return x, k, torch.tensor(history, dtype=torch.float64)
 
 
 def warmup(spmv, b, tol, maxiter):
-    """Compile the kernels and connect NCCL kernel by kernel."""
-    solve(spmv, b, tol, maxiter)
+    """Compile the kernels and connect NCCL kernel by kernel, with a
+    replacement after iteration 1 (aCG warms its -rr SpMVs up too)."""
+    solve(spmv, b, tol, maxiter, rr_period=1, rr_maxit=2)
+
+
+def solver_name(graph=False) -> str:
+    name = "triton-acg-pipelined-bicgstab" + ("-rr" if RR_PERIOD > 0 else "")
+    return name + ("-graph" if graph else "")
 
 
 if __name__ == "__main__":
     sys.exit(cg_dist.main(solve=solve, warmup=warmup,
-                          solver="triton-acg-pipelined-bicgstab",
-                          cleanup=close_exchanges))
+                          solver=solver_name(), cleanup=close_exchanges))

@@ -36,6 +36,9 @@ from test_cg_dist import CONFIG, HERE, free_port, write_partition
 TMP = tempfile.TemporaryDirectory()
 # assert_agrees on several ranks, whose dot products split differently.
 MULTI_RANK = dict(exact=12, rtol=1e-10)
+# The replacement period on several ranks: short, so that these 50-125
+# iteration solves replace their residuals several times.
+RANKS_RR_PERIOD = 10
 
 
 def convection_diffusion(n: int, wind=(20.0, 10.0)) -> str:
@@ -65,9 +68,11 @@ def convection_diffusion(n: int, wind=(20.0, 10.0)) -> str:
     return str(path)
 
 
-def reference(spec, tol, maxiter):
-    """aCG's acgsolvercuda_solve_pipelined_bicgstab, in PyTorch, from
-    x0 = 0 with b = A 1."""
+def reference(spec, tol, maxiter, rr_period=bicgstab_pipelined.RR_PERIOD,
+              rr_maxit=bicgstab_pipelined.RR_MAXIT):
+    """aCG's acgsolvercuda_solve_pipelined_bicgstab_rr (with rr_period = 0,
+    acgsolvercuda_solve_pipelined_bicgstab), in PyTorch, from x0 = 0 with
+    b = A 1."""
     matrix = matrices.load(spec)
     a = matrix.to_torch()
     b = a @ torch.ones(matrix.rows, dtype=torch.float64, device="cuda")
@@ -114,6 +119,13 @@ def reference(spec, tol, maxiter):
                     and math.isfinite(rho_old) and omega != 0.0
                     and rho_old != 0.0):
                 break
+        if bicgstab_pipelined.replaces(k - 1, rr_period, rr_maxit):
+            r = b - a @ x
+            w = a @ r
+            t = a @ w
+            s = a @ p
+            z = a @ s
+            v = a @ z
     np.seterr(**np_errors)
     return x.cpu().numpy(), k, np.array(history, dtype=np.float64)
 
@@ -131,12 +143,29 @@ def assert_agrees(case, k, history, x, k0, history0, x0, exact=16,
     44 for tol = 1e-8), though x agrees to 3e-11. (On 2 ranks the Triton
     solver takes 47, with x within 1e-10 of the reference's.) The early history shows
     that the arithmetic is the same; the iteration count and x that the
-    method converges as it should."""
+    method converges as it should.
+
+    A residual replacement after iteration p (0-based) makes r = b - A x
+    carry the SpMV's rounding instead of the recurrence's, and from history
+    entry p + 3 on the two part as they do later without it: on
+    poisson3d:20 with p = 5, the reference against itself with a dense
+    instead of a sparse SpMV goes from 6e-16 at entry 7 to 3e-14 at 8 and
+    2e-9 at 16 (and the Triton solver, whose SpMV rounds differently again,
+    from 8e-16 to 8e-13 and 9e-10). Use `exact_through` for those runs."""
     n = min(exact, history.size, history0.size)
     np.testing.assert_allclose(np.sqrt(history[:n]), np.sqrt(history0[:n]),
                                rtol=rtol)
     case.assertLessEqual(abs(k - k0), 2 + 0.25 * k0)
     case.assertLess(np.linalg.norm(x - x0) / np.linalg.norm(x0), xtol)
+
+
+def exact_through(period, maxit):
+    """How many history entries agree to rounding with replacements every
+    `period` iterations (see assert_agrees): those up to the first
+    iteration after the first replacement."""
+    if bicgstab_pipelined.replaces(period, period, maxit):
+        return period + 3
+    return 1 << 30
 
 
 def same_bits(case, first, second):
@@ -176,19 +205,27 @@ class OneRankTest(unittest.TestCase):
 
     def test_matches_reference(self):
         # Runs to tol = 1e-10, and fixed runs short enough to stay in the
-        # range where the history agrees to rounding throughout.
-        for spec, tol, maxiter in (("poisson3d:20", 1e-10, 300),
-                                   ("poisson2d:64", 1e-10, 500),
-                                   ("poisson2d:64", 0.0, 24),
-                                   (convection_diffusion(48), 1e-10, 300),
-                                   (convection_diffusion(48), 0.0, 16)):
+        # range where the history agrees to rounding throughout; with
+        # aCG's replacement period (100, which only poisson2d:64 and the
+        # convection-diffusion matrix reach), every 5 iterations, every 7
+        # up to iteration 30, and none (aCG's plain solver).
+        cases = []
+        for period, maxit in ((100, 1001), (5, 1001), (7, 30), (0, 1001)):
+            cases += [("poisson3d:20", 1e-10, 300, period, maxit),
+                      ("poisson2d:64", 1e-10, 500, period, maxit),
+                      ("poisson2d:64", 0.0, 24, period, maxit),
+                      (convection_diffusion(48), 1e-10, 300, period, maxit),
+                      (convection_diffusion(48), 0.0, 16, period, maxit)]
+        for spec, tol, maxiter, period, maxit in cases:
             for solve in (bicgstab_pipelined.solve,
                           bicgstab_pipelined_graph.solve):
-                with self.subTest(spec=spec, tol=tol,
-                                  solve=solve.__module__):
+                with self.subTest(spec=spec, tol=tol, period=period,
+                                  maxit=maxit, solve=solve.__module__):
                     spmv, b = self.setup(spec)
-                    x, k, history = solve(spmv, b, tol, maxiter)
-                    x0, k0, history0 = reference(spec, tol, maxiter)
+                    x, k, history = solve(spmv, b, tol, maxiter,
+                                          rr_period=period, rr_maxit=maxit)
+                    x0, k0, history0 = reference(spec, tol, maxiter, period,
+                                                 maxit)
                     if tol == 0.0:
                         self.assertEqual(k, maxiter)
                         exact = maxiter + 1
@@ -196,24 +233,30 @@ class OneRankTest(unittest.TestCase):
                         exact = 16
                         self.assertLess(math.sqrt(history[-1]),
                                         tol * math.sqrt(history[0]))
+                    exact = min(exact, exact_through(period, maxit))
                     self.assertEqual(history.numel(), k + 1)
                     assert_agrees(self, k, history.numpy(), x.cpu().numpy(),
                                   k0, history0, x0, exact=exact)
 
     def test_graph_same_bits_as_eager(self):
         # Eager, graph and eager again on one Exchange (the counters carry
-        # on), with an odd and an even number of iterations.
-        for spec, tol, maxiter in ((convection_diffusion(32), 1e-10, 300),
-                                   ("poisson2d:32", 0.0, 41),
-                                   ("poisson2d:32", 0.0, 40)):
-            with self.subTest(spec=spec, maxiter=maxiter):
+        # on), with an odd and an even number of iterations, and with a
+        # replacement every 10 iterations (with 41 iterations, also one
+        # after the last, iteration 40, as aCG does).
+        for spec, tol, maxiter, period in (
+                (convection_diffusion(32), 1e-10, 300, 10),
+                (convection_diffusion(32), 1e-10, 300, 0),
+                ("poisson2d:32", 0.0, 41, 10),
+                ("poisson2d:32", 0.0, 40, 10)):
+            with self.subTest(spec=spec, maxiter=maxiter, period=period):
                 spmv, b = self.setup(spec)
-                eager = bicgstab_pipelined.solve(spmv, b, tol, maxiter)
+                rr = dict(rr_period=period, rr_maxit=1001)
+                eager = bicgstab_pipelined.solve(spmv, b, tol, maxiter, **rr)
                 for _ in range(2):
                     same_bits(self, eager, bicgstab_pipelined_graph.solve(
-                        spmv, b, tol, maxiter))
+                        spmv, b, tol, maxiter, **rr))
                     same_bits(self, eager, bicgstab_pipelined.solve(
-                        spmv, b, tol, maxiter))
+                        spmv, b, tol, maxiter, **rr))
 
     def test_zero_rhs_and_lucky_breakdown(self):
         spmv, b = self.setup("poisson2d:2")
@@ -247,8 +290,9 @@ class SeveralRanksTest(unittest.TestCase):
                    str(parts), "--tol", repr(tol), "--maxiter", str(maxiter),
                    "--warmup", "5", "--spmv-inner", str(CONFIG),
                    "--spmv-outer", str(CONFIG), "--out", str(out)]
+        env = dict(os.environ, ACG_BICGSTAB_RR_PERIOD=str(RANKS_RR_PERIOD))
         done = subprocess.run(command, cwd=HERE, capture_output=True,
-                              text=True, timeout=600)
+                              text=True, timeout=600, env=env)
         self.assertIn(done.returncode, (0, 2), done.stderr[-3000:])
         with open(out / "result.json") as f:
             result = json.load(f)
@@ -256,12 +300,12 @@ class SeveralRanksTest(unittest.TestCase):
                 np.load(out / "history.npy"))
 
     def check(self, ranks, spec, part_of, tol=1e-10, maxiter=500):
-        x0, k0, history0 = reference(spec, tol, maxiter)
+        x0, k0, history0 = reference(spec, tol, maxiter, RANKS_RR_PERIOD)
         outs = []
         for script, solver in (
-                ("bicgstab_pipelined.py", "triton-acg-pipelined-bicgstab"),
+                ("bicgstab_pipelined.py", "triton-acg-pipelined-bicgstab-rr"),
                 ("bicgstab_pipelined_graph.py",
-                 "triton-acg-pipelined-bicgstab-graph")):
+                 "triton-acg-pipelined-bicgstab-rr-graph")):
             with tempfile.TemporaryDirectory() as out:
                 result, x, history = self.run_dist(
                     script, ranks, spec, part_of, tol, maxiter,
@@ -269,7 +313,11 @@ class SeveralRanksTest(unittest.TestCase):
             self.assertTrue(result["converged"])
             self.assertEqual(result["solver"], solver)
             assert_agrees(self, result["iterations"], history, x, k0,
-                          history0, x0, **MULTI_RANK)
+                          history0, x0, **dict(
+                              MULTI_RANK, exact=min(MULTI_RANK["exact"],
+                                                    exact_through(
+                                                        RANKS_RR_PERIOD,
+                                                        1001))))
             self.assertLess(result["true_relative_residual"], 10 * tol)
             outs.append((result, x, history))
         # The graph version gives the eager one's bits.

@@ -98,6 +98,17 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
   is faster than the faster of aCG's 2- and 3-stream variants at every
   point: by 5–10% on 1–4 GPUs and by 5–19% on 16–32 H100s. On 32 it takes
   150.5 / 197.5 / 254.9 µs against 184.8 / 208.8 / 300.6.
+- **With residual replacement** (section 14): the solver now follows aCG's
+  `acg-pipelined-bicgstab-rr` by default. Replacement keeps the recurrence
+  and true residuals together, but only while it runs: aCG's schedule stops
+  it at iteration 1000.
+  - It fixes neither the iteration-count spread between runs that round
+    differently nor convergence. No solver reaches 1e-9 on the three
+    matrices, even in 60,000 iterations on 32 GPUs.
+  - It costs a few µs per iteration on 32 GPUs.
+  - The graph version stays faster than the faster aCG `-rr` variant, by
+    4–10% on 1–4 GPUs and 2–19% on 16–32: 166.2 / 211.4 / 268.4 µs on 32,
+    against 204.5 / 215.6 / 307.0.
 
 ### Side-by-side summary: aCG vs Triton (µs/iter, 10,000 iterations)
 
@@ -1997,6 +2008,11 @@ mn5/scaling.sbatch` (1 GPU: `--nodes=1 --ntasks-per-node=1
 
 ## 13. Pipelined BiCGStab with NCCL GIN (`bicgstab_pipelined.py`, `bicgstab_pipelined_graph.py`, 2026-12-09)
 
+(Since section 14, `bicgstab_pipelined.py` replaces the residual as aCG's
+`-rr` does by default; this section's plain solver is
+`ACG_BICGSTAB_RR_PERIOD=0`, and `mn5/bicgstab_compare.sbatch` runs it with
+`VARIANT=plain`.)
+
 **What it is.** A Triton version of the SC'26 aCG's pipelined BiCGStab
 (Cools & Vanroose 2017; `acg-cuda --solver acg-pipelined-bicgstab`,
 `acgsolvercuda_solve_pipelined_bicgstab` in `acg/cgcuda.c`, aCG `5ff8adb`).
@@ -2129,11 +2145,156 @@ bicgstab_pipelined_graph.py <parts dir> --b <b.mtx> --tol 0 --maxiter 1000
 --out <dir>`. Tests: `../../.venv/bin/python -m unittest -v
 test_bicgstab_pipelined`. On MareNostrum 5: `sbatch --nodes=N/4
 --ntasks-per-node=4 --export=ALL,GPUS=N,STEPS=time
-mn5/bicgstab_compare.sbatch` (jobs `49920088` with the converged runs,
+mn5/bicgstab_compare.sbatch`, adding `VARIANT=plain` since section 14 (jobs `49920088` with the converged runs,
 `49920496`, `49920786`, `49920928`); cross-node check: `sbatch --nodes=2
 --export=ALL,PROGRAM="bicgstab_pipelined.py
 bicgstab_pipelined_graph.py",REFERENCE=test_bicgstab_pipelined
 mn5/check_pipelined.sbatch`.
+
+## 14. Pipelined BiCGStab with residual replacement (`-rr`, 2026-12-09)
+
+**What changed.** `bicgstab_pipelined.py` now follows aCG's
+`acg-pipelined-bicgstab-rr` (`acgsolvercuda_solve_pipelined_bicgstab_rr`),
+the variant the SC'26 artifact's PIPE-BICGSTAB jobs ran. After iteration k
+(0-based), when k > 0, k is a multiple of 100 and k < 1001, it recomputes
+the vectors the recurrences carry from the primary x and p:
+r = b − A x, w = A r, t = A w, s = A p, z = A s, v = A z. α, β, ρ and ω
+are kept.
+- **Where the schedule comes from:** it mirrors PETSc's KSPPIPEBCGS. The
+  defaults are aCG's compile-time `ACG_BICGSTAB_RR_PERIOD` and
+  `ACG_BICGSTAB_RR_MAXIT`; the artifact's build uses them too.
+- **Settings:** environment variables of the same names override them here.
+  `ACG_BICGSTAB_RR_PERIOD=0` gives section 13's plain solver.
+- **Solver names** end in `-rr` when replacement is on.
+- **Halos:** our halos are one-sided puts with no matching receive, so two
+  halos in a row into the same ghosts need a sync in between. Each SpMV that
+  reads ghosts in the replacement is therefore followed by a one-value
+  allreduce. There are six; they alternate between channels A and B, so R1
+  and R2 keep theirs.
+- **Window regions:** the halos of x, r, p and s go through z's window
+  region; z and w are recomputed anyway.
+- **Graph version:** the replacement is a third CUDA graph.
+
+### Correctness
+
+- **Reference and tests:** the PyTorch reference has the replacement. The
+  tests run replacement every 100 iterations (aCG's), every 5, every 7 up to
+  iteration 30, and never, eagerly and as graphs. On several ranks they
+  replace every 10 iterations. The graph version still gives the eager
+  one's bits, including a replacement after the last iteration, as aCG
+  does.
+- **Where the histories part:** after a replacement, r = b − A x carries
+  the SpMV's rounding instead of the recurrence's. The histories then part
+  from two iterations after the first replacement. The reference against
+  itself, with a dense instead of a sparse SpMV, goes from 6e-16 to 3e-14
+  and then 2e-9 within 8 iterations; ours goes from 8e-16 to 8e-13 and
+  9e-10. So exact agreement is checked up to that point, and iterations
+  and x after it.
+- **Results:** all tests pass locally on 1–4 A100s. Across two MN5 nodes
+  (`49921623`), every run converges in 125–126 iterations against the
+  reference's 123, with x within 3.3e-9 and true residuals below 1e-10.
+- **Against aCG `-rr` after 1,000 iterations,** at every GPU count:
+
+| Matrix | aCG `-rr`, 2-stream / 3-stream | Triton `-rr`, eager / graph |
+|---|---|---|
+| Serena | 1.13–1.39e-4 | 0.88–1.53e-4 |
+| Bump | 1.00–1.49e-2 | 1.07–1.82e-2 |
+| Queen | 1.44–1.73e-2 | 1.26–1.97e-2 |
+
+### Does it fix the iteration counts? No
+
+**Converging to tol = 1e-9.** No solver reaches it in 10,000 iterations,
+with or without replacement:
+- **4 GPUs:** aCG `-rr` ends at 2.3e-6 / 1.1e-3 / 1.6e-3 (Serena / Bump /
+  Queen), Triton `-rr` at 2.6e-6 / 1.2e-3 / 1.5e-3.
+- **32 GPUs:** aCG `-rr` ends at 5.5e-7 on Serena, Triton `-rr` at 3.1e-6.
+
+**60,000 iterations on 32 GPUs.** For scale, aCG's CG needs 29,245
+iterations on Serena (Baseline). Relative residuals:
+
+| 60,000 iterations, 32 GPUs | Serena | Bump | Queen |
+|---|---|---|---|
+| aCG `-rr` (recurrence residual) | 2.1e-9 | 1.7e-4 | 1.1e-3 |
+| Triton `-rr`, recurrence / true | 5.1e-8 / 2.4e-3 (stopped at 30,020) | 2.2e-4 / 3.5e-2 | 1.1e-3 / 4.3e-2 |
+| Triton, replacing every 100 with no cap, recurrence = true | 3.6e-8 | 2.7e-4 | 4.8e-4 |
+
+- **The cap undoes replacement.** With aCG's cap at iteration 1000, the
+  recurrence residual drifts far from the true one again: by 4 orders of
+  magnitude on Serena and 40× on Queen. aCG reports its recurrence residual
+  and writes no x, so its true residual is unknown; it likely drifted the
+  same way.
+- **Uncapped, the drift goes, but convergence doesn't improve.** The
+  recurrence and true residuals stay equal (also locally on 4 A100s:
+  1.56e-6 both), but convergence is no faster.
+- **Our capped Serena run stopped early,** at 30,020 iterations, on aCG's
+  breakdown test (ω or ρ exactly 0 after r stagnated). aCG's run took
+  another rounding path and didn't hit it.
+
+**The spread in iteration counts.** This is the 25% the tests allow, and
+replacement doesn't change it. Runs of the reference with three dot-product
+summation orders, to tol = 1e-10:
+
+| Problem | Plain | `-rr` (every 100) | every 10, no cap |
+|---|---|---|---|
+| poisson3d:24 | 52–59 | 52–59 (no replacement reached) | 51–55 |
+| poisson3d:40 | 80–84 | 80–84 (no replacement reached) | 76–79 |
+| convection–diffusion 48² | 104–110 | 105–117 | 109–124 |
+| convection–diffusion 96² | 211–227 | 208–226 | 202–232 |
+| poisson2d:128 | 195–199 | 195–196 | 193–195 |
+
+**Why replacement doesn't help.** It removes the gap between the recurrence
+and true residuals. The iteration count, though, is set by where
+BiCGStab's non-monotone residual first dips below the tolerance, and
+rounding moves that point whatever the gap. The limit on these matrices is
+BiCGStab's slow convergence, not lost accuracy.
+
+### Time per iteration, MareNostrum 5 H100s (1,000 iterations, `-rr`)
+
+µs per iteration, one run of each:
+- 1 GPU: job `49921968`; 4 GPUs: `49921661`; 16 GPUs: `49922288`.
+- 32 GPUs: `49923565`, which ran `-rr` and plain on the same nodes.
+  Plain results are in parentheses.
+
+aCG is the SC'26 artifact's `acg-pipelined-bicgstab-rr`.
+
+| Matrix | GPUs | aCG 2-stream | aCG 3-stream | Triton eager | Triton graph | graph / best aCG |
+|---|---|---|---|---|---|---|
+| Serena | 1 | 1453.7 | 1457.4 | 1366.9 | 1362.4 | 0.94 |
+| Serena | 4 | 432.5 | 442.4 | 472.5 | 390.3 | 0.90 |
+| Serena | 16 | 254.3 | 199.9 | 301.0 | 179.1 | 0.90 |
+| Serena | 32 | 230.2 (223.8) | 204.5 (209.9) | 308.6 (305.2) | 166.2 (158.7) | 0.81 (0.76) |
+| Bump | 1 | 2950.3 | 2945.2 | 2665.6 | 2660.2 | 0.90 |
+| Bump | 4 | 780.5 | 780.4 | 777.8 | 725.9 | 0.93 |
+| Bump | 16 | 343.7 | 278.6 | 341.7 | 232.0 | 0.83 |
+| Bump | 32 | 275.6 (272.1) | 215.6 (212.5) | 328.0 (313.5) | 211.4 (207.9) | 0.98 (0.98) |
+| Queen | 1 | 6568.8 | 6569.1 | 6247.9 | 6242.7 | 0.95 |
+| Queen | 4 | 1687.1 | 1676.2 | 1646.1 | 1604.8 | 0.96 |
+| Queen | 16 | 586.9 | 505.9 | 577.5 | 458.0 | 0.91 |
+| Queen | 32 | 385.9 (378.2) | 307.0 (301.4) | 352.2 (339.3) | 268.4 (263.0) | 0.87 (0.87) |
+
+- **Graph version against aCG:** with `-rr` too, the graph version is
+  faster than the faster aCG variant at every point: by 4–10% on 1–4 GPUs
+  and by 2–19% on 16–32. Bump on 32 GPUs is the closest, at 211.4 against
+  215.6 µs.
+- **What replacement costs:** nine replacements in 1,000 iterations.
+  - On 1 GPU it adds 31 / 62 / 152 µs per iteration (Serena / Bump /
+    Queen) to aCG and to the Triton solvers alike, in proportion to the
+    SpMV's cost: six SpMVs every 100 iterations.
+  - On 32 GPUs, on the same nodes, it adds 3.5–7.5 µs per iteration to the
+    graph version and −5 to +8 µs to aCG's two variants.
+  - The earlier 32-GPU `-rr` job (`49922379`) ran on other nodes and
+    measured 175.2 / 222.9 / 271.7 µs. That spread is node-to-node
+    variation; it is why the plain/`-rr` comparison above was rerun on the
+    same nodes.
+- **The eager version** is still launch-bound from 16 GPUs on.
+
+**Reproduce.** Tests: `../../.venv/bin/python -m unittest -v
+test_bicgstab_pipelined`. On MareNostrum 5: `sbatch --nodes=N/4
+--ntasks-per-node=4 --export=ALL,GPUS=N,STEPS=time
+mn5/bicgstab_compare.sbatch`. `VARIANT` is `rr` by default, `plain`, or
+`"rr plain"` for both on the same nodes. `STEPS=converge` with
+`MAXITER=60000` runs the converged comparison, including the uncapped
+Triton run (`-nocap-tol`).
 
 ## Where the data is, and how to reproduce
 
@@ -2154,6 +2315,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | CUDA-graph variant (section 8) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/` and `.log`; MareNostrum 5: `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/triton-graph/` and `triton-graph.log` |
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
 | Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/`; 2-/3-stream comparison (2026-12-09): `results/<m>/np{1,4,16,32}/{acg-2s,acgpcg-2s,acgpcg-3s}.log`, `acg-2s-x.mtx`, `triton-pipelined-graph-c/`, jobs `49914248`, `49914726`, `49915362`, `49916494`; profiles in `results/<m>/np{4,16,32}/profile-pipelined/` and copied to `~/matrices/<m>/profile-pipelined/np{4,16,32}/` (np32 without the SQLite exports) |
+| Pipelined BiCGStab with replacement (section 14) | MareNostrum 5: `results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr-{2s,3s}.log`, `triton-bicgstab-rr[-graph]/` and `.log`; at 4 and 32 GPUs the runs to 1e-9, `*-rr-2s-tol.log`, `triton-bicgstab-rr-graph[-nocap]-tol/`, which at 32 GPUs hold the 60,000-iteration runs, the 10,000-iteration ones only in job log `49922379`; at 32 GPUs the plain files are now job `49923565`'s), cross-node check `pipelined-check-49921623/`, job logs in `logs/` (`49921623`, `49921661`, `49921968`, `49922288`, `49922379`, `49923340`, `49923565`); copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`, section 13's 32-GPU plain runs moved to `np32-job49920928/` |
 | Pipelined BiCGStab (section 13) | MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-{2s,3s}.log`, `triton-bicgstab[-graph]/` and `.log`; at 4 GPUs also the runs to 1e-9, `*-tol*`), cross-node checks in `pipelined-check-{49919800,49919883}/`, job logs in `logs/`; copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/` |
 | MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |
 
