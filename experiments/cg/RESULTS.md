@@ -109,6 +109,18 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
   - The graph version stays faster than the faster aCG `-rr` variant, by
     4–10% on 1–4 GPUs and 2–19% on 16–32: 166.2 / 211.4 / 268.4 µs on 32,
     against 204.5 / 215.6 / 307.0.
+- **Against a CUDA-graph aCG** (section 15): aCG has no graph BiCGStab, so
+  one was added to it (`mn5/acg-bicgstab-graph.patch`) and the six solvers
+  were run on the same nodes.
+  - Graph against graph, Triton is 3–11% faster at 11 of 12 points, and ties
+    on Bump at 32 GPUs: 162.0 / 206.3 / 270.6 µs against 181.8 / 204.6 /
+    281.8 on 32.
+  - Eager against eager, Triton is 5–10% faster on 1 GPU, even on 4, and
+    11–63% slower from 16 GPUs on, where its Python launches dominate.
+  - Graphs make aCG's 3-stream solver up to 9% faster but its 2-stream one
+    7–17% slower on 16–32 GPUs. The profiles show the GPU idle least with
+    Triton's graph version, and aCG's graph launches, with NCCL nodes,
+    costing 110–125 µs on the host against Triton's 21.
 
 ### Side-by-side summary: aCG vs Triton (µs/iter, 10,000 iterations)
 
@@ -2296,6 +2308,167 @@ mn5/bicgstab_compare.sbatch`. `VARIANT` is `rr` by default, `plain`, or
 `MAXITER=60000` runs the converged comparison, including the uncapped
 Triton run (`-nocap-tol`).
 
+## 15. A CUDA-graph aCG: eager against eager, graph against graph (2026-12-10)
+
+**Why.** Sections 13 and 14 compared Triton's CUDA-graph BiCGStab with aCG,
+which has no graph version, so part of Triton's lead could have been the
+graphs. This section adds one to aCG, so eager is compared with eager and
+graph with graph, and profiles all six solvers as section 12 did for CG.
+
+### aCG with CUDA graphs (`acg-pipelined-bicgstab-rr-graph`)
+
+**How it is built.** `mn5/acg-bicgstab-graph.patch` adds the solver to the
+SC'26 artifact's aCG. `mn5/build_acg_graph.sh` builds it the way the
+artifact's `build-acg-cuda.sh` does: the same environment and flags, with
+`marenostrum5.patch`, on a copy of its `src/aCG`. The artifact is only read.
+The binary lands in `$WORK/acg-graph/bin/acg-cuda`. Everything else in it is
+the artifact's; its eager solvers are unchanged, the `-rr` one now behind a
+wrapper.
+
+**What changes in the solver.** It is aCG's `-rr` solver with one argument
+more:
+- **Iterations as graphs.** Each iteration, steps 1–15 up to the copy of the
+  scalars the host tests, is captured on first use, with its streams, events,
+  NCCL calls, cuBLAS dot products and cuSPARSE SpMVs. Later iterations replay
+  it. So does each residual replacement.
+- **Priorities kept.** The graphs are instantiated with
+  `cudaGraphInstantiateFlagUseNodePriority`, so kernels keep the priorities
+  of the streams they were captured from.
+- **The host waits for the scalars only.** It waits on an external event
+  recorded right after the scalar copy, as the eager solver waits on its copy
+  stream. The rest of the graph keeps running meanwhile.
+- **Same timing as Triton's graph version.** Both graphs are captured inside
+  the timed solve. An untimed three-iteration graph solve first pays for the
+  first capture and launch, NCCL's included. It restores x and the solver's
+  counters afterwards.
+
+**Checks.** On 16 GPUs (job `49952867`), eager and graph, 2- and 3-stream,
+twice each:
+- After 5 iterations, all eight runs agree to every printed digit.
+- After 10 iterations, eager aCG already differs from itself in the 10th
+  digit (1.10190980754e13 against 1.10190980718e13). The graph runs fall in
+  the same range.
+- After 150 iterations, eager spans 2.89–3.52e11 and graph 2.91–3.52e11.
+
+aCG is not bitwise reproducible across nodes, so this is as close as the
+check can get.
+
+### Time per iteration, MareNostrum 5 H100s (1,000 iterations, `-rr`)
+
+µs per iteration. Each job ran all six solvers on the same nodes, once each:
+1 GPU `49953210`, 4 GPUs `49953540`, 16 `49953925`, 32 `49954261`.
+
+| Matrix | GPUs | aCG eager 2s / 3s | Triton eager | Triton / best aCG, eager | aCG graph 2s / 3s | Triton graph | Triton / best aCG, graph |
+|---|---|---|---|---|---|---|---|
+| Serena | 1 | 1456.1 / 1456.9 | 1366.8 | 0.94 | 1433.7 / 1435.1 | 1362.0 | 0.95 |
+| Serena | 4 | 431.2 / 418.6 | 465.4 | 1.11 | 416.3 / 402.7 | 390.0 | 0.97 |
+| Serena | 16 | 234.7 / 188.0 | 299.2 | 1.59 | 275.6 / 182.6 | 163.6 | 0.90 |
+| Serena | 32 | 219.1 / 183.7 | 299.8 | 1.63 | 251.6 / 181.8 | 162.0 | 0.89 |
+| Bump | 1 | 2946.6 / 2947.7 | 2665.3 | 0.90 | 2928.4 / 2926.0 | 2660.0 | 0.91 |
+| Bump | 4 | 779.8 / 792.0 | 779.1 | 1.00 | 758.3 / 748.2 | 725.8 | 0.97 |
+| Bump | 16 | 322.0 / 274.7 | 317.2 | 1.15 | 360.7 / 253.4 | 238.4 | 0.94 |
+| Bump | 32 | 257.3 / 208.2 | 336.6 | 1.62 | 302.2 / 204.6 | 206.3 | 1.01 |
+| Queen | 1 | 6568.2 / 6566.2 | 6248.1 | 0.95 | 6545.4 / 6545.4 | 6242.7 | 0.95 |
+| Queen | 4 | 1684.9 / 1699.9 | 1646.8 | 0.98 | 1664.3 / 1661.0 | 1610.4 | 0.97 |
+| Queen | 16 | 561.0 / 509.9 | 566.9 | 1.11 | 602.4 / 475.0 | 457.6 | 0.96 |
+| Queen | 32 | 370.8 / 310.3 | 349.5 | 1.13 | 415.6 / 281.8 | 270.6 | 0.96 |
+
+- **Graph against graph.** Triton's graph version is faster than the faster
+  aCG graph variant at 11 of 12 points: by 3–10% on 1–16 GPUs and 4–11% on
+  32. Bump on 32 GPUs is a tie (206.3 against 204.6 µs, within run-to-run
+  variation). So most of section 14's lead on 16–32 GPUs survives, but it
+  shrinks: on Queen at 32 GPUs from 13% to 4%.
+- **Eager against eager.**
+  - On 1 GPU, Triton is 5–10% faster: there is no communication, and its
+    kernels are fused.
+  - On 4 GPUs, it is about even (0.98–1.11).
+  - From 16 GPUs on, aCG's eager solver is faster, by 11–63%. Triton's eager
+    version launches its kernels from Python and is launch-bound there, at
+    about 300 µs per iteration whatever the matrix (sections 13 and 14).
+- **What graphs do for aCG:**
+  - **3-stream:** 0.3–9% faster. Most on Queen (310 → 282 µs on 32 GPUs)
+    and Bump (275 → 253 on 16), and little on Serena at 32 (184 → 182).
+  - **2-stream:** 7–17% *slower* on 16–32 GPUs (Serena 219 → 252 on 32),
+    though 1–4% faster on 1–4. In both graph variants NCCL's halo
+    send/recv starts later than eager: about 50 µs after its pack kernel
+    (Serena, 32 GPUs, rank 0), against about 10 µs eager. In 3-stream mode
+    that is hidden, because the allreduce, on its own communicator and
+    stream, and the local SpMV run meanwhile. In 2-stream mode the halo and
+    the allreduce share one communicator, which runs them one after the
+    other, and the allreduce sits on the compute stream ahead of the SpMV.
+    So halo, allreduce and SpMV form one chain, and the late start adds to
+    it.
+- **What graphs do for Triton:** nothing measurable on 1 GPU, 5–16% on 4,
+  and 1.2–1.9× on 16–32, where its eager version is launch-bound.
+
+### Profiles
+
+Nsight Systems traces of 500 iterations: 4 GPUs `49960205`, 16 `49955398`,
+32 `49954660`. The graph versions were traced node by node. Analysis is by
+`profiling/bicgstab_profile.py`: iterations 50–449 of the timed solve, mean
+over ranks, µs per iteration.
+
+At 16 GPUs only Serena is complete: that job hit its 1.5-hour limit,
+Triton's graph trace of Bump was killed (exit 137), and Queen never ran.
+**Tracing slows the eager aCG solver most**, by 115–123 traced API calls per
+iteration (Serena, 32 GPUs: 364 against 219 µs untraced). The graph versions
+make 1–3 calls, so their traced walls are closer to the untraced ones (Triton
+186 against 162). So compare the solvers by the untraced table above, and
+use the profiles for where the time goes.
+
+| Serena, 32 GPUs | aCG 2s | aCG 3s | aCG graph 2s | aCG graph 3s | Triton eager | Triton graph |
+|---|---|---|---|---|---|---|
+| wall (median) | 364 (329) | 334 (304) | 286 (272) | 225 (210) | 495 (459) | 186 (177) |
+| GPU idle | 49 | 67 | 48 | 40 | 185 | 32 |
+| SpMV kernels | 51 | 54 | 52 | 52 | 39 | 38 |
+| halo kernels | 106 | 126 | 94 | 108 | 38 | 44 |
+| allreduce kernels | 147 | 148 | 79 | 107 | 267 | 130 |
+| dot products | 29 | 29 | 27 | 27 | 5 | 8 |
+| updates and scalars | 9 | 9 | 10 | 9 | 9 | 9 |
+| host in CUDA syncs | 129 | 82 | 193 | 127 | 0 | 0 |
+| launches / API calls | 34 / 115 | 34 / 123 | 1.1 / 2.6 | 1.1 / 2.6 | 14 / 51 | 1 / 1 |
+
+Kernel times overlap across streams. The communication kernels' times
+include waiting for the other ranks.
+
+**Where the time goes on 16–32 GPUs.**
+- **The GPU is busy the most with Triton's graph version.** 32 µs of its
+  186 µs iteration is idle on Serena at 32 GPUs, against 40 µs of 225 for
+  aCG's 3-stream graph. On Bump and Queen at 32: 32 / 26 µs against 34 /
+  22. It does the same work in fewer, fused kernels:
+  - its dot products cost 8 µs against aCG's 27–29, which uses two cuBLAS
+    kernels for each of 7 dot products;
+  - its SpMV kernels cost 38 µs against 51, on Serena, where they also hold
+    the dot products of q·y and the R2 partials.
+- **Launching a graph costs aCG far more.** On the host, aCG's
+  `cudaGraphLaunch` takes 110–125 µs (traced) per iteration graph, against
+  21 µs for Triton's. aCG's graph has about 30 kernel nodes, NCCL ones among
+  them; NCCL adds host work for each inter-node send/recv and allreduce.
+  Triton's communication is device-initiated (GIN), so its graph holds
+  kernels and copies only. The launch overlaps with the end of the previous
+  graph (the host waits only for the scalars), so the GPU gap it leaves is
+  smaller than the call: on Serena at 32 GPUs, about 25 µs from the scalar
+  copy to the next iteration's first kernel, for aCG's 2-stream graph.
+- **aCG's allreduce is quicker, Triton's halo is.** NCCL's tree allreduce
+  (`AllReduce_Sum_f64_TREE_LL`) takes 24–38 µs per reduction on Serena at
+  32 GPUs. Triton's hierarchical GIN allreduce takes 53–60 µs, but it starts
+  as soon as the partial dot products are written and overlaps the SpMV.
+  NCCL's SendRecv halo takes 39–48 µs against Triton's 10–12 µs send plus
+  5 µs wait kernels.
+- **On 4 GPUs (one node)** everything is SpMV-bound: SpMV kernels are
+  300–1460 µs of a 390–1720 µs iteration on all three matrices. Untraced,
+  graphs save aCG 15–22 µs per iteration and Triton 36–75 µs. That is
+  mostly GPU idle between launches: traced, aCG's 2-stream idle drops from
+  49–52 to 19–21 µs, Triton's from 25–77 to 5–9 µs.
+
+**Reproduce.** Build the graph aCG once, on a login node:
+`experiments/cg/mn5/build_acg_graph.sh`. Then, from `$WORK/code`:
+- timings: `sbatch --nodes=N/4 --ntasks-per-node=4 --export=ALL,GPUS=N,STEPS=time mn5/bicgstab_compare.sbatch`;
+- profiles: the same with `STEPS=profile` and `--time=01:30:00`, then
+  `python3 profiling/bicgstab_profile.py results/<m>/npN/bicgstab/profile`;
+- the eager/graph check: `STEPS=check`, needing a partition for N (Serena
+  has 4, 16 and 32).
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -2315,6 +2488,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | CUDA-graph variant (section 8) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-graph/` and `.log`; MareNostrum 5: `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/triton-graph/` and `triton-graph.log` |
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
 | Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/`; 2-/3-stream comparison (2026-12-09): `results/<m>/np{1,4,16,32}/{acg-2s,acgpcg-2s,acgpcg-3s}.log`, `acg-2s-x.mtx`, `triton-pipelined-graph-c/`, jobs `49914248`, `49914726`, `49915362`, `49916494`; profiles in `results/<m>/np{4,16,32}/profile-pipelined/` and copied to `~/matrices/<m>/profile-pipelined/np{4,16,32}/` (np32 without the SQLite exports) |
+| CUDA-graph aCG and BiCGStab profiles (section 15) | MareNostrum 5: `results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr-graph-{2s,3s}.log` next to the eager aCG and Triton logs, which these jobs rewrote; `profile/` at 4, 16 (Serena complete, Bump without Triton's graph trace, no Queen) and 32 GPUs, with `summary.txt`; `check-*.log` at 16 GPUs for Serena), the binary and its build in `acg-graph/`, job logs in `logs/` (`49952867`, `49953210`, `49953540`, `49953925`, `49954261`, `49954660`, `49955398`, `49960205`); copied without x, SQLite exports and ranks other than 0's traces to `~/matrices/<m>/bicgstab/np{1,4,16,32}/` |
 | Pipelined BiCGStab with replacement (section 14) | MareNostrum 5: `results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr-{2s,3s}.log`, `triton-bicgstab-rr[-graph]/` and `.log`; at 4 and 32 GPUs the runs to 1e-9, `*-rr-2s-tol.log`, `triton-bicgstab-rr-graph[-nocap]-tol/`, which at 32 GPUs hold the 60,000-iteration runs, the 10,000-iteration ones only in job log `49922379`; at 32 GPUs the plain files are now job `49923565`'s), cross-node check `pipelined-check-49921623/`, job logs in `logs/` (`49921623`, `49921661`, `49921968`, `49922288`, `49922379`, `49923340`, `49923565`); copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`, section 13's 32-GPU plain runs moved to `np32-job49920928/` |
 | Pipelined BiCGStab (section 13) | MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-{2s,3s}.log`, `triton-bicgstab[-graph]/` and `.log`; at 4 GPUs also the runs to 1e-9, `*-tol*`), cross-node checks in `pipelined-check-{49919800,49919883}/`, job logs in `logs/`; copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/` |
 | MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |

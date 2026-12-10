@@ -1,0 +1,419 @@
+--- a/acg/cgcuda.c
++++ b/acg/cgcuda.c
+@@ -8603,7 +8603,57 @@
+  * may be distributed across multiple processes; the two global reductions
+  * per iteration are overlapped with the two sparse matrix-vector products.
+  */
+-int acgsolvercuda_solve_pipelined_bicgstab_rr(
++/*
++ * ACG_GRAPH: helpers for the CUDA-graph version of the pipelined BiCGStab
++ * with residual replacement, ‘acg-pipelined-bicgstab-rr-graph’.
++ */
++static int pbicgstab_graph_error(const char *what, int err)
++{
++  fprintf(stderr, "%s: %s failed: %s\n", __func__, what,
++          cudaGetErrorString((cudaError_t)err));
++  return ACG_ERR_CUDA;
++}
++
++/* in the graph version, records ‘hostEvent’ on ‘copystream’ once the scalars
++ * have been copied, as an external event that the host can wait for, and
++ * records ‘copiedEvent’ again after it, so that the compute stream's wait on
++ * ‘copiedEvent’ joins this node back into the captured graph */
++static int pbicgstab_graph_host_event(
++    int use_graph,
++    cudaStream_t copystream,
++    cudaEvent_t hostEvent,
++    cudaEvent_t copiedEvent)
++{
++  if (!use_graph)
++    return ACG_SUCCESS;
++  int err = cudaEventRecordWithFlags(hostEvent, copystream, cudaEventRecordExternal);
++  if (err)
++    return pbicgstab_graph_error("cudaEventRecordWithFlags", err);
++  err = cudaEventRecord(copiedEvent, copystream);
++  if (err)
++    return pbicgstab_graph_error("cudaEventRecord", err);
++  return ACG_SUCCESS;
++}
++
++/* ends the capture on ‘stream’, instantiates the graph with the priorities
++ * of the streams its kernels were captured from, and launches it */
++static int pbicgstab_graph_end(cudaStream_t stream, cudaGraphExec_t *exec)
++{
++  cudaGraph_t graph;
++  int err = cudaStreamEndCapture(stream, &graph);
++  if (err)
++    return pbicgstab_graph_error("cudaStreamEndCapture", err);
++  err = cudaGraphInstantiateWithFlags(exec, graph, cudaGraphInstantiateFlagUseNodePriority);
++  if (err)
++    return pbicgstab_graph_error("cudaGraphInstantiateWithFlags", err);
++  cudaGraphDestroy(graph);
++  err = cudaGraphLaunch(*exec, stream);
++  if (err)
++    return pbicgstab_graph_error("cudaGraphLaunch", err);
++  return ACG_SUCCESS;
++}
++
++static int pipelined_bicgstab_rr(
+     struct acgsolvercuda *cg,
+     const struct acgsymcsrmatrix *A,
+     const struct acgvector *b,
+@@ -8618,7 +8668,8 @@
+     int tag,
+     int *errcode,
+     cublasHandle_t cublas,
+-    cusparseHandle_t cusparse)
++    cusparseHandle_t cusparse,
++    int use_graph)
+ {
+   int err;
+   if (b->size < A->nrows)
+@@ -8802,6 +8853,11 @@
+   cudaEvent_t scalarsReduced, scalarsCopied;
+   cudaEventCreateWithFlags(&scalarsReduced, cudaEventDisableTiming);
+   cudaEventCreateWithFlags(&scalarsCopied, cudaEventDisableTiming);
++  /* ACG_GRAPH: recorded inside the iteration graph right after the copies
++   * of the scalars, so that the host waits for them alone, as it does on
++   * ‘copystream’ in the eager solver */
++  cudaEvent_t scalarsHost;
++  cudaEventCreateWithFlags(&scalarsHost, cudaEventDisableTiming);
+   double *h_scalars;
+   err = cudaMallocHost((void **)&h_scalars, 3 * sizeof(*h_scalars));
+   if (err)
+@@ -9129,8 +9185,39 @@
+     if (err)
+       return ACG_ERR_CUDA;
+   }
++  /*
++   * ACG_GRAPH: with ‘use_graph’, each iteration (steps 1-15 with both
++   * reductions and SpMVs, up to the copy of the scalars that the host tests)
++   * is captured once as a CUDA graph and then replayed, and so is the
++   * residual replacement. Both graphs are captured on first use inside the
++   * timed region, as the Triton graph solver does. Pass 0, untimed, is a
++   * three-iteration graph solve that replaces the residual after iteration
++   * 1, so that the first capture and launch of each graph (NCCL's included)
++   * are paid for before the timing starts, like the eager warmup above. It
++   * overwrites the device copy of x, which is restored before pass 1, and
++   * the solver statistics, which are restored after it.
++   */
++  const int maxits_arg = maxits;
++  const double residualatol_arg = residualatol;
++  const double residualrtol_arg = residualrtol;
++  struct acgsolvercuda cg_saved = *cg;
++  cudaGraphExec_t iterexec = NULL, rrexec = NULL;
++  bool converged = false, breakdown = false;
++  for (int pass = use_graph ? 0 : 1; pass < 2; pass++)
++  {
++  int maxits = pass ? maxits_arg : 3;
++  double residualatol = pass ? residualatol_arg : 0;
++  double residualrtol = pass ? residualrtol_arg : 0;
++  if (pass == 1 && use_graph)
++  {
++    *cg = cg_saved;
++    err = cudaMemcpyAsync(
++        d_x, x->x, x->num_nonzeros * sizeof(*d_x), cudaMemcpyHostToDevice, stream);
++    if (err)
++      return ACG_ERR_CUDA;
++  }
+   /* set initial state */
+-  bool converged = false;
++  converged = false;
+   cg->nsolves++;
+   cg->niterations = 0;
+   cg->bnrm2 = INFINITY;
+@@ -9317,15 +9404,15 @@
+     return ACG_ERR_CUDA;
+ 
+   /* iterative solver loop */
+-  bool breakdown = false;
++  breakdown = false;
+   /* fixed-iteration benchmark mode: no stopping criteria are set, so run
+    * exactly ‘maxits’ iterations and disable the breakdown early-out */
+   bool fixed_iterations =
+       (diffatol == 0 && diffrtol == 0 && residualatol == 0 && residualrtol == 0);
+   /* residual-replacement schedule (mirrors PETSc KSPPIPEBCGS); a period of
+    * 0 disables it, and rr_maxit <= 0 removes the upper iteration cap */
+-  const int rr_period = ACG_BICGSTAB_RR_PERIOD;
+-  const int rr_maxit = ACG_BICGSTAB_RR_MAXIT;
++  const int rr_period = pass ? ACG_BICGSTAB_RR_PERIOD : 1;
++  const int rr_maxit = pass ? ACG_BICGSTAB_RR_MAXIT : 2;
+   /* the stream that makes a reduction readable, and how many scalars the host
+    * needs each iteration: the residual norm always, ω and ρ only when the
+    * breakdown test is active */
+@@ -9334,6 +9421,20 @@
+   int nscalars = fixed_iterations ? 1 : 3;
+   for (int k = 0; k < maxits; k++)
+   {
++    if (iterexec)
++    {
++      err = cudaGraphLaunch(iterexec, stream);
++      if (err)
++        return pbicgstab_graph_error("cudaGraphLaunch", err);
++    }
++    else
++    {
++    if (use_graph)
++    {
++      err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
++      if (err)
++        return pbicgstab_graph_error("cudaStreamBeginCapture", err);
++    }
+     /* steps 1-3: p,s,z recurrences */
+     err = acgsolvercuda_pipelined_bicgstab_psz_update(n_owned, d_beta, d_omega, d_r, d_w, d_t, d_p, d_s, d_z, d_v, stream);
+     if (err)
+@@ -9495,6 +9596,9 @@
+           scalarsReduced, scalarsCopied);
+       if (err)
+         return err;
++      err = pbicgstab_graph_host_event(use_graph, copystream, scalarsHost, scalarsCopied);
++      if (err)
++        return err;
+     }
+ // err = bicgstab_spmv(
+ //     A, comm, commsize, nocomm_p2p, cg->halo, cg->haloexchange, tag, errcode,
+@@ -9575,6 +9679,9 @@
+           scalarsReduced, scalarsCopied);
+       if (err)
+         return err;
++      err = pbicgstab_graph_host_event(use_graph, copystream, scalarsHost, scalarsCopied);
++      if (err)
++        return err;
+     }
+ 
+     /* the scalar update overwrites ρ in place, so hold it back until the copy
+@@ -9591,13 +9698,22 @@
+     if (err)
+       return err;
+ 
++    if (use_graph)
++    {
++      err = pbicgstab_graph_end(stream, &iterexec);
++      if (err)
++        return err;
++    }
++    }
++
+     /* residual norm for convergence. Only the few bytes staged on
+      * ‘copystream’ are waited for, and they were gated on the reduction alone,
+      * so the trailing sparse matrix-vector product, the scalar update and the
+      * launches of the next iteration all overlap with this. Synchronising on
+      * the compute stream instead would drain the whole queue every
+      * iteration. */
+-    err = cudaStreamSynchronize(copystream);
++    err = use_graph ? cudaEventSynchronize(scalarsHost)
++                    : cudaStreamSynchronize(copystream);
+     if (err)
+       return ACG_ERR_CUDA;
+     cg->rnrm2 = sqrt(h_scalars[0]);
+@@ -9663,6 +9779,21 @@
+     if (rr_period > 0 && k > 0 && (k % rr_period) == 0 &&
+         (rr_maxit <= 0 || k < rr_maxit))
+     {
++      if (rrexec)
++      {
++        err = cudaGraphLaunch(rrexec, stream);
++        if (err)
++          return pbicgstab_graph_error("cudaGraphLaunch", err);
++        cg->ngemv += 6;
++      }
++      else
++      {
++      if (use_graph)
++      {
++        err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
++        if (err)
++          return pbicgstab_graph_error("cudaStreamBeginCapture", err);
++      }
+       /* r = b − A·x */
+       err = acgsolvercuda_dcopy(n_owned, d_r, d_b, stream);
+       if (err)
+@@ -9770,6 +9901,13 @@
+       if (err)
+         return err;
+       cg->ngemv++;
++      if (use_graph)
++      {
++        err = pbicgstab_graph_end(stream, &rrexec);
++        if (err)
++          return err;
++      }
++      }
+     }
+   }
+   /* The loop no longer drains the compute stream every iteration, so the
+@@ -9781,6 +9919,12 @@
+   cudaStreamSynchronize(stream);
+   gettime(&t1);
+   cg->tsolve += elapsed(t0, t1);
++  if (iterexec)
++    cudaGraphExecDestroy(iterexec);
++  if (rrexec)
++    cudaGraphExecDestroy(rrexec);
++  iterexec = rrexec = NULL;
++  }
+ 
+   /* copy solution back to host */
+   err = cudaMemcpy(x->x, d_x, x->num_nonzeros * sizeof(*d_x), cudaMemcpyDeviceToHost);
+@@ -9835,6 +9979,7 @@
+   cudaStreamDestroy(collective_stream);
+   cudaEventDestroy(scalarsReduced);
+   cudaEventDestroy(scalarsCopied);
++  cudaEventDestroy(scalarsHost);
+   cudaStreamDestroy(copystream);
+   cudaFreeHost(h_scalars);
+ 
+@@ -9870,6 +10015,57 @@
+ }
+ 
+ 
++/**
++ * ‘acgsolvercuda_solve_pipelined_bicgstab_rr()’ solves the given linear
++ * system with the pipelined BiCGStab method and periodic residual
++ * replacement, enqueueing each iteration kernel by kernel.
++ */
++int acgsolvercuda_solve_pipelined_bicgstab_rr(
++    struct acgsolvercuda *cg,
++    const struct acgsymcsrmatrix *A,
++    const struct acgvector *b,
++    struct acgvector *x,
++    int maxits,
++    double diffatol,
++    double diffrtol,
++    double residualatol,
++    double residualrtol,
++    int warmup,
++    struct acgcomm *comm,
++    int tag,
++    int *errcode,
++    cublasHandle_t cublas,
++    cusparseHandle_t cusparse)
++{
++  return pipelined_bicgstab_rr(cg, A, b, x, maxits, diffatol, diffrtol, residualatol, residualrtol, warmup, comm, tag, errcode, cublas, cusparse, 0);
++}
++
++/**
++ * ‘acgsolvercuda_solve_pipelined_bicgstab_rr_graph()’ is
++ * ‘acgsolvercuda_solve_pipelined_bicgstab_rr()’ with each iteration, and
++ * each residual replacement, replayed as a CUDA graph (ACG_GRAPH).
++ */
++int acgsolvercuda_solve_pipelined_bicgstab_rr_graph(
++    struct acgsolvercuda *cg,
++    const struct acgsymcsrmatrix *A,
++    const struct acgvector *b,
++    struct acgvector *x,
++    int maxits,
++    double diffatol,
++    double diffrtol,
++    double residualatol,
++    double residualrtol,
++    int warmup,
++    struct acgcomm *comm,
++    int tag,
++    int *errcode,
++    cublasHandle_t cublas,
++    cusparseHandle_t cusparse)
++{
++  return pipelined_bicgstab_rr(cg, A, b, x, maxits, diffatol, diffrtol, residualatol, residualrtol, warmup, comm, tag, errcode, cublas, cusparse, 1);
++}
++
++
+ /**
+  * ‘acgsolvercuda_solve_pipelined()’ solves the given linear system,
+  * Ax=b, using a pipelined conjugate gradient method. The linear
+--- a/acg/cgcuda.h
++++ b/acg/cgcuda.h
+@@ -421,6 +421,28 @@
+         int *errcode,
+         cublasHandle_t cublas,
+         cusparseHandle_t cusparse);
++
++    /**
++     * ‘acgsolvercuda_solve_pipelined_bicgstab_rr_graph()’ is
++     * ‘acgsolvercuda_solve_pipelined_bicgstab_rr()’ with each iteration,
++     * and each residual replacement, replayed as a CUDA graph.
++     */
++    ACG_API int acgsolvercuda_solve_pipelined_bicgstab_rr_graph(
++        struct acgsolvercuda *cg,
++        const struct acgsymcsrmatrix *A,
++        const struct acgvector *b,
++        struct acgvector *x,
++        int maxits,
++        double diffatol,
++        double diffrtol,
++        double residualatol,
++        double residualrtol,
++        int warmup,
++        struct acgcomm *comm,
++        int tag,
++        int *errcode,
++        cublasHandle_t cublas,
++        cusparseHandle_t cusparse);
+ #endif
+ 
+     /*
+--- a/cuda/acg-cuda.c
++++ b/cuda/acg-cuda.c
+@@ -136,6 +136,7 @@
+     acgsolver_acg_preconditioned_bicgstab,         /* native Preconditioned BiCGStab */
+     acgsolver_acg_pipelined_bicgstab,              /* native Pipelined BiCGStab (unpreconditioned) */
+     acgsolver_acg_pipelined_bicgstab_rr,           /* native Pipelined BiCGStab + residual replacement */
++    acgsolver_acg_pipelined_bicgstab_rr_graph,     /* the same, replayed as CUDA graphs */
+ };
+ 
+ /**
+@@ -179,6 +180,10 @@
+     {
+         return "acg-pipelined-bicgstab-rr";
+     }
++    else if (solvertype == acgsolver_acg_pipelined_bicgstab_rr_graph)
++    {
++        return "acg-pipelined-bicgstab-rr-graph";
++    }
+     else if (solvertype == acgsolver_petsc)
+     {
+         return "petsc";
+@@ -853,6 +858,10 @@
+             {
+                 args->solvertype = acgsolver_acg_pipelined_bicgstab_rr;
+             }
++            else if (strcasecmp(s, "acg-pipelined-bicgstab-rr-graph") == 0)
++            {
++                args->solvertype = acgsolver_acg_pipelined_bicgstab_rr_graph;
++            }
+             else if (strcasecmp(s, "petsc") == 0)
+             {
+                 args->solvertype = acgsolver_petsc;
+@@ -1871,6 +1880,10 @@
+         {
+             fprintf(stderr, "using aCG solver (pipelined BiCGStab, residual replacement)\n");
+         }
++        else if (args.solvertype == acgsolver_acg_pipelined_bicgstab_rr_graph)
++        {
++            fprintf(stderr, "using aCG solver (pipelined BiCGStab, residual replacement, CUDA graphs)\n");
++        }
+         else if (args.solvertype == acgsolver_petsc)
+         {
+             fprintf(stderr, "using PETSc solver\n");
+@@ -2261,6 +2274,7 @@
+         bool bicgstab_solver =
+             args.solvertype == acgsolver_acg_pipelined_bicgstab ||
+             args.solvertype == acgsolver_acg_pipelined_bicgstab_rr ||
++            args.solvertype == acgsolver_acg_pipelined_bicgstab_rr_graph ||
+             args.solvertype == acgsolver_acg_preconditioned_bicgstab ||
+             args.solvertype == acgsolver_petsc_bicgstab ||
+             args.solvertype == acgsolver_petsc_pipelined_bicgstab;
+@@ -3559,6 +3573,13 @@
+                 &cg, &A, &b, &x, maxits, diffatol, diffrtol, residualatol,
+                 residualrtol, args.warmup, &comm, tag, &mpierrcode, cublas,
+                 cusparse);
++        }
++        else if (args.solvertype == acgsolver_acg_pipelined_bicgstab_rr_graph)
++        {
++            err = acgsolvercuda_solve_pipelined_bicgstab_rr_graph(
++                &cg, &A, &b, &x, maxits, diffatol, diffrtol, residualatol,
++                residualrtol, args.warmup, &comm, tag, &mpierrcode, cublas,
++                cusparse);
+         }
+         else if (args.solvertype == acgsolver_acg_device_preconditioned)
+         {

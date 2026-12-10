@@ -20,11 +20,21 @@
 #   acgbicg$SUFFIX-3s   the same with --comm nccl-split: the allreduces on a
 #                       third, highest-priority stream, on a communicator
 #                       split from the main one
+#   acgbicg-rr-graph-2s, acgbicg-rr-graph-3s (VARIANT=rr only)
+#                       acg-pipelined-bicgstab-rr-graph, the same aCG solver
+#                       with each iteration and each residual replacement
+#                       replayed as a CUDA graph: the artifact's source with
+#                       mn5/acg-bicgstab-graph.patch, built by
+#                       mn5/build_acg_graph.sh into ACG_GRAPH_BIN
 #   triton-bicgstab$SUFFIX, triton-bicgstab$SUFFIX-graph
 #                       bicgstab_pipelined.py and bicgstab_pipelined_graph.py
 #
 # The baseline aCG has no BiCGStab, so aCG here is the SC'26 artifact's
 # build (aCG 5ff8adb, NVHPC 25.5), run as pipelined_compare.sbatch runs it.
+# "check" (not in the default STEPS) runs the patched binary's eager and
+# graph solvers, 2- and 3-stream, twice each for each of CHECK_ITERATIONS
+# ("5 10 150": before rounding is amplified, and past the replacement at
+# 100), and prints their final residuals.
 #
 # STEPS (default "time converge"): "time" runs ITERATIONS (1,000, as the
 # artifact's PIPE-BICGSTAB runs) iterations of each with no stopping test,
@@ -55,11 +65,14 @@ for VARIANT in $VARIANTS; do
   [[ $VARIANT == rr || $VARIANT == plain ]] || { echo "VARIANT must be rr and/or plain" >&2; exit 1; }
 done
 ARTIFACT=${ARTIFACT:-/gpfs/scratch/etur02/koc037305/sc26-artifact-v4}
+ACG_GRAPH_BIN=${ACG_GRAPH_BIN:-$WORK/acg-graph/bin/acg-cuda}
+CHECK_ITERATIONS=${CHECK_ITERATIONS:-"5 10 150"}
 NSYS=$(command -v nsys)  # from env.sh's CUDA; the artifact's subshell purges modules
 NSYS_ACG="--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true"
 echo "job $SLURM_JOB_ID: $GPUS GPU(s) on $SLURM_JOB_NODELIST, variants $VARIANTS"
 
 acg() {  # acg <comm args> <iterations> <rtol> [prefix...]: artifact aCG
+  # (ACG_BIN and SOLVER, if set, pick another binary and solver)
   local comm=$1 iterations=$2 rtol=$3; shift 3
   local partition=()
   ((GPUS > 1)) && partition=(--partition="$MATRICES/$m/parts/$m-parts$GPUS.mtx")
@@ -78,7 +91,7 @@ acg() {  # acg <comm args> <iterations> <rtol> [prefix...]: artifact aCG
     mpirun -np "$GPUS" --map-by "ppr:$((GPUS < 4 ? GPUS : 4)):node" --bind-to none \
       -x LD_LIBRARY_PATH -x OMP_NUM_THREADS "$@" \
       /bin/sh -c '"$0" "$@"; exit 0' \
-      "$ARTIFACT/bin/acg-cuda" --solver "$ACG_SOLVER" \
+      "${ACG_BIN:-$ARTIFACT/bin/acg-cuda}" --solver "${SOLVER:-$ACG_SOLVER}" \
       $comm "${partition[@]}" --max-iterations "$iterations" \
       --residual-rtol "$rtol" --numfmt %.17g -v "$MATRICES/$m/$m.mtx" "$MATRICES/$m/b.mtx"
   )
@@ -110,11 +123,28 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   mkdir -p "$prof"
   echo "=== $m, $GPUS GPU(s), $ACG_SOLVER ($(date +%T))"
 
+  if [[ $STEPS == *" check "* && $VARIANT == rr ]]; then
+    for n in $CHECK_ITERATIONS; do
+      for s in 2s 3s; do
+        comm=COMM_${s^^}
+        for solver in $ACG_SOLVER $ACG_SOLVER $ACG_SOLVER-graph $ACG_SOLVER-graph; do
+          log=$out/check-$solver-$s-$n.log
+          ACG_BIN=$ACG_GRAPH_BIN SOLVER=$solver acg "${!comm}" "$n" 0 > /dev/null 2> "$log"
+          echo "check $solver $s exit $?: $(grep -hE '^ *(iterations|residual 2-norm):' "$log" | tr -s ' ' | tr '\n' ' ')"
+        done
+      done
+    done
+  fi
+
   if [[ $STEPS == *" time "* ]]; then
     for s in 2s 3s; do
       comm=COMM_${s^^}
       acg "${!comm}" "$ITERATIONS" 0 > /dev/null 2> "$out/$ACG_NAME-$s.log"
       echo "$ACG_NAME-$s exit $?: $(grep -h 'total solver time' "$out/$ACG_NAME-$s.log")"
+      [[ $VARIANT == rr ]] || continue
+      ACG_BIN=$ACG_GRAPH_BIN SOLVER=$ACG_SOLVER-graph \
+        acg "${!comm}" "$ITERATIONS" 0 > /dev/null 2> "$out/$ACG_NAME-graph-$s.log"
+      echo "$ACG_NAME-graph-$s exit $?: $(grep -h 'total solver time' "$out/$ACG_NAME-graph-$s.log")"
     done
     for entry in "${PROGRAMS[@]}"; do
       name=${entry%%:*}
@@ -126,6 +156,11 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   if [[ $STEPS == *" converge "* ]]; then
     acg "$COMM_2S" "$MAXITER" "$TOL" > /dev/null 2> "$out/$ACG_NAME-2s-tol.log"
     echo "$ACG_NAME-2s to $TOL exit $?: $(grep -hE 'total solver time|iterations:|residual 2-norm' "$out/$ACG_NAME-2s-tol.log" | tr -s ' ' | tr '\n' ' ')"
+    if [[ $VARIANT == rr ]]; then
+      ACG_BIN=$ACG_GRAPH_BIN SOLVER=$ACG_SOLVER-graph \
+        acg "$COMM_2S" "$MAXITER" "$TOL" > /dev/null 2> "$out/$ACG_NAME-graph-2s-tol.log"
+      echo "$ACG_NAME-graph-2s to $TOL exit $?: $(grep -hE 'total solver time|iterations:|residual 2-norm' "$out/$ACG_NAME-graph-2s-tol.log" | tr -s ' ' | tr '\n' ' ')"
+    fi
     name=triton-bicgstab$SUFFIX-graph-tol
     triton bicgstab_pipelined_graph.py "$MAXITER" "$TOL" -- \
       --out "$out/$name" > "$out/$name.log" 2>&1
@@ -145,12 +180,22 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
     acg "${!comm}" "$PROFILE_ITERATIONS" 0 "$NSYS" profile $NSYS_ACG \
       -o "$prof/$ACG_NAME-$s.%q{OMPI_COMM_WORLD_RANK}" > /dev/null 2> "$prof/$ACG_NAME-$s.log"
     echo "$ACG_NAME-$s profile exit $?"
+    [[ $VARIANT == rr ]] || continue
+    ACG_BIN=$ACG_GRAPH_BIN SOLVER=$ACG_SOLVER-graph \
+      acg "${!comm}" "$PROFILE_ITERATIONS" 0 "$NSYS" profile $NSYS_ACG --cuda-graph-trace=node \
+      -o "$prof/$ACG_NAME-graph-$s.%q{OMPI_COMM_WORLD_RANK}" > /dev/null 2> "$prof/$ACG_NAME-graph-$s.log"
+    echo "$ACG_NAME-graph-$s profile exit $?"
   done
+  triton bicgstab_pipelined.py "$PROFILE_ITERATIONS" 0 nsys profile \
+    --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none \
+    --force-overwrite=true -o "$prof/triton-eager$SUFFIX.%q{SLURM_PROCID}" -- --nvtx \
+    > "$prof/triton-eager$SUFFIX.log" 2>&1
+  echo "triton-eager$SUFFIX profile exit $?: $(grep -h 'ranks=' "$prof/triton-eager$SUFFIX.log")"
   triton bicgstab_pipelined_graph.py "$PROFILE_ITERATIONS" 0 nsys profile \
     --trace=cuda,nvtx,osrt --cuda-graph-trace=node --sample=none --cpuctxsw=none \
-    --force-overwrite=true -o "$prof/triton-nodes.%q{SLURM_PROCID}" -- --nvtx \
-    > "$prof/triton-nodes.log" 2>&1
-  echo "triton-nodes profile exit $?: $(grep -h 'ranks=' "$prof/triton-nodes.log")"
+    --force-overwrite=true -o "$prof/triton-nodes$SUFFIX.%q{SLURM_PROCID}" -- --nvtx \
+    > "$prof/triton-nodes$SUFFIX.log" 2>&1
+  echo "triton-nodes$SUFFIX profile exit $?: $(grep -h 'ranks=' "$prof/triton-nodes$SUFFIX.log")"
   ls "$prof"/*.nsys-rep | xargs -P 16 -I{} sh -c \
     'nsys export -t sqlite -f true -o "${1%.nsys-rep}.sqlite" "$1" > /dev/null 2>&1' _ {}
  done
