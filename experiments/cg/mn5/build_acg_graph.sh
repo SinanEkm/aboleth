@@ -2,7 +2,9 @@
 # Build the SC'26 artifact's aCG with acg-bicgstab-graph.patch, which adds
 # the solver acg-pipelined-bicgstab-rr-graph: aCG's pipelined BiCGStab with
 # residual replacement, with each iteration and each replacement replayed as
-# a CUDA graph. Everything else in the binary is the artifact's.
+# a CUDA graph. Everything else in the binary is the artifact's. With
+# ACG_SRC set, the aCG source tree there is built instead, without that
+# patch (an aCG that has its own acg-pipelined-bicgstab-rr-graph).
 #
 # This follows the artifact's scripts/marenostrum5/build-acg-cuda.sh: the
 # same environment (NVHPC 25.5, CUDA 12.9), flags and marenostrum5.patch,
@@ -29,9 +31,9 @@ SRC_DIR=$DEST/src
 BUILD_DIR=$DEST/build
 rm -rf "$SRC_DIR" "$BUILD_DIR"
 mkdir -p "$SRC_DIR" "$DEST/bin"
-cp -R src/aCG/. "$SRC_DIR"
+cp -R "${ACG_SRC:-src/aCG}/." "$SRC_DIR"
 patch -d "$SRC_DIR" -p1 < scripts/marenostrum5/marenostrum5.patch
-patch -d "$SRC_DIR" -p1 < "$HERE/acg-bicgstab-graph.patch"
+[[ -n ${ACG_SRC:-} ]] || patch -d "$SRC_DIR" -p1 < "$HERE/acg-bicgstab-graph.patch"
 
 CC=nvc cmake -S "$SRC_DIR/cuda" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE= \

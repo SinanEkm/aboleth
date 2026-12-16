@@ -46,7 +46,8 @@
 # <name>-nocap-tol); "profile" takes
 # Nsight Systems traces of PROFILE_ITERATIONS (500) iterations, one report
 # per rank (not on 1 GPU). The artifact's acg-cuda writes no x, so its runs
-# are compared by their residuals. Submit from $WORK/code:
+# are compared by their residuals. Outputs go to $RESULTS (env.sh; default
+# $WORK/results). Submit from $CODE (default $WORK/code):
 #
 #   sbatch --nodes=8 --ntasks-per-node=4 --export=ALL,GPUS=32 mn5/bicgstab_compare.sbatch
 #   sbatch --nodes=1 --ntasks-per-node=1 --gpus-per-node=1 --export=ALL,GPUS=1 mn5/bicgstab_compare.sbatch
@@ -118,7 +119,7 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   PROGRAMS=(triton-bicgstab$SUFFIX:bicgstab_pipelined.py
             triton-bicgstab$SUFFIX-graph:bicgstab_pipelined_graph.py)
   ACG_NAME=acgbicg$SUFFIX
-  out=$WORK/results/$m/np$GPUS/bicgstab
+  out=$RESULTS/$m/np$GPUS/bicgstab
   prof=$out/profile
   mkdir -p "$prof"
   echo "=== $m, $GPUS GPU(s), $ACG_SOLVER ($(date +%T))"

@@ -8,9 +8,11 @@ module load gcc/13.2.0 cuda/12.8 openmpi/4.1.5-gcc >/dev/null 2>&1
 # partitions, the aCG build and all outputs.
 ABOLETH=${ABOLETH:-$HOME/repos/aboleth}
 WORK=${WORK:-/gpfs/scratch/etur02/koc037305/cg-scaling}
-CODE=$WORK/code
+CODE=${CODE:-$WORK/code}
 ACG=$WORK/acg-build/acg-cuda
 MATRICES=$WORK/matrices
+# Outputs; RESULTS can point elsewhere (e.g. home when scratch is full).
+RESULTS=${RESULTS:-$WORK/results}
 
 # aCG links the venv's NCCL, so both solvers use the same NCCL.
 NCCL_LIB=$ABOLETH/.venv/lib/python3.12/site-packages/nvidia/nccl/lib
