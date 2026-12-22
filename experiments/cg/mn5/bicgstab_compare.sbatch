@@ -45,7 +45,8 @@
 # iterations with no upper limit (ACG_BICGSTAB_RR_MAXIT=0;
 # <name>-nocap-tol); "profile" takes
 # Nsight Systems traces of PROFILE_ITERATIONS (500) iterations, one report
-# per rank (not on 1 GPU). The artifact's acg-cuda writes no x, so its runs
+# per rank (not on 1 GPU), of the solvers in PROFILE_SOLVERS (default
+# "acg acg-graph triton": eager aCG, graph aCG, both Triton versions). The artifact's acg-cuda writes no x, so its runs
 # are compared by their residuals. Outputs go to $RESULTS (env.sh; default
 # $WORK/results). Submit from $CODE (default $WORK/code):
 #
@@ -67,6 +68,8 @@ for VARIANT in $VARIANTS; do
 done
 ARTIFACT=${ARTIFACT:-/gpfs/scratch/etur02/koc037305/sc26-artifact-v4}
 ACG_GRAPH_BIN=${ACG_GRAPH_BIN:-$WORK/acg-graph/bin/acg-cuda}
+PROFILE_SOLVERS=" ${PROFILE_SOLVERS:-acg acg-graph triton} "  # or colon-separated
+PROFILE_SOLVERS=${PROFILE_SOLVERS//:/ }
 CHECK_ITERATIONS=${CHECK_ITERATIONS:-"5 10 150"}
 NSYS=$(command -v nsys)  # from env.sh's CUDA; the artifact's subshell purges modules
 NSYS_ACG="--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true"
@@ -178,15 +181,18 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   [[ $STEPS == *" profile "* ]] && ((GPUS > 1)) || continue
   for s in 2s 3s; do
     comm=COMM_${s^^}
-    acg "${!comm}" "$PROFILE_ITERATIONS" 0 "$NSYS" profile $NSYS_ACG \
-      -o "$prof/$ACG_NAME-$s.%q{OMPI_COMM_WORLD_RANK}" > /dev/null 2> "$prof/$ACG_NAME-$s.log"
-    echo "$ACG_NAME-$s profile exit $?"
-    [[ $VARIANT == rr ]] || continue
+    if [[ $PROFILE_SOLVERS == *" acg "* ]]; then
+      acg "${!comm}" "$PROFILE_ITERATIONS" 0 "$NSYS" profile $NSYS_ACG \
+        -o "$prof/$ACG_NAME-$s.%q{OMPI_COMM_WORLD_RANK}" > /dev/null 2> "$prof/$ACG_NAME-$s.log"
+      echo "$ACG_NAME-$s profile exit $?"
+    fi
+    [[ $VARIANT == rr && $PROFILE_SOLVERS == *" acg-graph "* ]] || continue
     ACG_BIN=$ACG_GRAPH_BIN SOLVER=$ACG_SOLVER-graph \
       acg "${!comm}" "$PROFILE_ITERATIONS" 0 "$NSYS" profile $NSYS_ACG --cuda-graph-trace=node \
       -o "$prof/$ACG_NAME-graph-$s.%q{OMPI_COMM_WORLD_RANK}" > /dev/null 2> "$prof/$ACG_NAME-graph-$s.log"
     echo "$ACG_NAME-graph-$s profile exit $?"
   done
+  if [[ $PROFILE_SOLVERS == *" triton "* ]]; then
   triton bicgstab_pipelined.py "$PROFILE_ITERATIONS" 0 nsys profile \
     --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none \
     --force-overwrite=true -o "$prof/triton-eager$SUFFIX.%q{SLURM_PROCID}" -- --nvtx \
@@ -197,6 +203,7 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
     --force-overwrite=true -o "$prof/triton-nodes$SUFFIX.%q{SLURM_PROCID}" -- --nvtx \
     > "$prof/triton-nodes$SUFFIX.log" 2>&1
   echo "triton-nodes$SUFFIX profile exit $?: $(grep -h 'ranks=' "$prof/triton-nodes$SUFFIX.log")"
+  fi
   ls "$prof"/*.nsys-rep | xargs -P 16 -I{} sh -c \
     'nsys export -t sqlite -f true -o "${1%.nsys-rep}.sqlite" "$1" > /dev/null 2>&1' _ {}
  done
