@@ -2460,19 +2460,63 @@ hosts wait every iteration for ‖r‖², but in different ways:
   idle gaps:
   - Its dot products cost 8 µs per iteration against aCG's 26–27, which
     uses two cuBLAS kernels for each of 7 dot products.
-  - Its SpMV kernels cost 38 µs against 51 on Serena, and they also hold
-    the dot products of q·y and the R2 partials.
+  - Its SpMV kernels cost 38 µs against 51 on Serena. Each product is two
+    kernels (interior rows, then border rows after the halo), against
+    cuSPARSE's four (a scaling kernel before each `csrmv`).
+  - Per iteration it launches 14 kernels against aCG's 34 (rank 0, Serena,
+    32 GPUs): the 7 dot products are fused into its two update kernels,
+    which also compute α, β and ω, plus one reduction kernel per allreduce
+    (14 cuBLAS kernels and a scalar kernel in aCG); its halo writes
+    straight into the neighbours' ghost entries (no unpack kernel).
   - Its halo kernels take 44 µs against 108, and its allreduces 130 against
     113 (both including waiting).
-- **Launching a graph is expensive for aCG.** On the host, each launch of
-  aCG's iteration graph takes 109–170 µs (traced, Serena, 32 GPUs, rank 0),
-  against 21 µs for Triton's. aCG's graph has about 30 kernel nodes, NCCL
-  ones among them; NCCL adds host work for each inter-node send/recv and
-  allreduce. Triton's communication is device-initiated (GIN), so its graph
-  holds only kernels and copies. The launch overlaps the end of the previous
-  graph, since the host waits only for the scalars. So the gap it leaves on
-  the GPU is smaller than the call: on Serena at 32 GPUs, about 25–70 µs
-  from the scalar copy to the next iteration's first kernel.
+- **Launch overhead, measured on the local A100**
+  (`profiling/launch_overhead.{cu,py}`, untraced, empty kernels):
+
+  | | µs on the host |
+  |---|---|
+  | `cudaLaunchKernel` from C (aCG), 1 or 17 arguments | 2.9–3.1 |
+  | Triton launch from Python, 1 argument | 10.2–10.7 |
+  | Triton launch from Python, 17 arguments (as the update kernels) | 20.8–21.5 |
+  | PyTorch op (`zero_`) | 5.8–6.0 |
+  | NVTX range push and pop | 0.34 |
+  | `cudaGraphLaunch` from C, 1–100 kernels | 2.5–2.8 |
+  | PyTorch `CUDAGraph.replay()`, 1–100 Triton kernels | 4.0–4.3 |
+
+  - The CUDA launch call itself costs the same for both (`cuLaunchKernelEx`
+    or `cudaLaunchKernel`, 2.7–3.0 µs median in the eager MN5 traces).
+    Triton's extra cost is Python: binding and checking each argument
+    (about 0.65 µs per argument) and looking up the compiled kernel.
+  - In the eager MN5 traces, consecutive launches are 3.1 µs apart on aCG's
+    host (median) and 22 µs apart on Triton's. So eager Triton spends about
+    14 × 22 ≈ 300 µs per iteration launching, against aCG's 34 × 3 ≈ 100 µs
+    plus its event calls; that is why the eager Triton solver is host-bound
+    from 16 GPUs on.
+  - On the GPU, empty kernels back to back take 1.0 µs each from a graph
+    and 3.0 µs (C) or 10.2 µs (Triton) launched one by one, when the host
+    is the limit.
+- **Launching a graph costs aCG more, but tracing inflates both.** In the
+  traces, each launch of aCG's iteration graph takes 109–170 µs on the host
+  (Serena, 32 GPUs, rank 0) against 21 µs for Triton's. Two things add to
+  that:
+  - **Node-level tracing** adds about 1 µs per kernel node to every launch:
+    on the local A100, a graph of 34 empty kernels takes 2.7 µs to launch
+    untraced and 36.9 µs traced with `--cuda-graph-trace=node`
+    (`profiling/launch_overhead.cu`). aCG's graph has about 34 kernel nodes,
+    Triton's 14.
+  - **NCCL's host nodes:** capturing aCG's graphs made 15
+    `cudaLaunchHostFunc` calls (most likely NCCL's proxy callbacks for
+    inter-node operations), so its graph holds host-function nodes.
+    Triton's communication is device-initiated (GIN), so its graph holds
+    only kernels, copies and event records.
+
+  Untraced, a graph of plain kernels costs 2.6–2.8 µs to launch from C and
+  4.0–4.3 µs from PyTorch's `replay()`, whatever its size (1–100 kernels).
+  aCG's untraced launch time on MN5 has not been measured. The launch
+  overlaps the end of the previous graph, since the host waits only for the
+  scalars, so the gap it leaves on the GPU is smaller than the call: on
+  Serena at 32 GPUs (traced), about 25–70 µs from the scalar copy to the
+  next iteration's first kernel.
 - **Why the 2-stream graph is slower than the 2-stream eager solver.** In
   both graph variants NCCL's halo send/recv starts 45–48 µs after its pack
   kernel ends, against about 3 µs eager (rank 0, Serena, 32 GPUs).
