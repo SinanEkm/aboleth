@@ -3,16 +3,19 @@
 
 module load gcc/13.2.0 cuda/12.8 openmpi/4.1.5-gcc >/dev/null 2>&1
 
-# The Aboleth checkout whose .venv (torch 2.13, Triton 3.8, NCCL 2.29.3)
-# runs the Triton solver, and the work directory with code, matrices,
-# partitions, the aCG build and all outputs.
-ABOLETH=${ABOLETH:-$HOME/repos/aboleth}
+# The Aboleth checkout in the project folder (mn5/build_aboleth.sbatch),
+# whose .venv (torch 2.13, Triton 3.8, NCCL 2.29.3) runs the Triton solvers
+# and whose experiments/cg is the code; the scratch work directory with the
+# matrices, partitions and the aCG build; outputs and logs in the project
+# folder.
+PROJECT=${PROJECT:-/gpfs/projects/etur02/sekmekcibasi}
+ABOLETH=${ABOLETH:-$PROJECT/aboleth}
 WORK=${WORK:-/gpfs/scratch/etur02/koc037305/cg-scaling}
-CODE=${CODE:-$WORK/code}
+CODE=${CODE:-$ABOLETH/experiments/cg}
 ACG=$WORK/acg-build/acg-cuda
 MATRICES=$WORK/matrices
-# Outputs; RESULTS can point elsewhere (e.g. home when scratch is full).
-RESULTS=${RESULTS:-$WORK/results}
+RESULTS=${RESULTS:-$PROJECT/cg-results}
+LOGS=${LOGS:-$PROJECT/cg-logs}
 
 # aCG links the venv's NCCL, so both solvers use the same NCCL.
 NCCL_LIB=$ABOLETH/.venv/lib/python3.12/site-packages/nvidia/nccl/lib
