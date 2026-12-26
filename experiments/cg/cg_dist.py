@@ -331,6 +331,8 @@ def load_part(args, rank, world, device):
 
 def right_hand_side(args, part, matrix, device):
     owned = part.global_index[:part.owned]
+    if args.b == "ones":  # aCG's right-hand side when given none
+        return torch.ones(part.owned, dtype=torch.float64, device=device)
     if args.b:
         b = cached_vector(pathlib.Path(args.b).expanduser())
         if b.size != part.rows:
@@ -360,7 +362,8 @@ def parse_args(argv=None):
                         "a .mtx file or matrices.load spec")
     parser.add_argument("--partition", help="with a matrix: a partition "
                         "file, or `slabs` (default)")
-    parser.add_argument("--b", help="right-hand side, a MatrixMarket vector "
+    parser.add_argument("--b", help="right-hand side, a MatrixMarket vector, "
+                        "or `ones` (aCG's default; no error is reported) "
                         "(default: A 1, with a matrix only)")
     parser.add_argument("--exact-ones", action=argparse.BooleanOptionalAction,
                         default=True, help="report the error against x = 1 "
@@ -471,7 +474,7 @@ def _run_main(args, rank, world, device, solve, warmup, solver) -> int:
         xa = cached_vector(pathlib.Path(args.acg_x).expanduser())
         acg_difference = float(np.linalg.norm(global_x - xa)
                                / np.linalg.norm(xa))
-    exact = args.exact_ones
+    exact = args.exact_ones and args.b != "ones"
     converged = args.tol == 0 or r0 == 0.0 or rn < args.tol * r0
     result = Result(
         solver=solver,

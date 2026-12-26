@@ -37,6 +37,9 @@
 # the same order; the job checks that they give the same bits, eager
 # against eager and graph against graph, then deletes their x.npy.
 #
+# MATRICES_TO_RUN=heart12 runs the cardiac matrix (139.6M rows) from the
+# dataset in env.sh instead, with aCG's default b = 1 (inputs below).
+#
 # The baseline aCG has no BiCGStab, so aCG here is the SC'26 artifact's
 # build (aCG 5ff8adb, NVHPC 25.5), run as pipelined_compare.sbatch runs it.
 # "check" (not in the default STEPS) runs the patched binary's eager and
@@ -83,11 +86,30 @@ NSYS=$(command -v nsys)  # from env.sh's CUDA; the artifact's subshell purges mo
 NSYS_ACG="--trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true"
 echo "job $SLURM_JOB_ID: $GPUS GPU(s) on $SLURM_JOB_NODELIST, variants $VARIANTS"
 
+inputs() {  # aCG's and Triton's inputs for matrix $m on $GPUS GPUs
+  if [[ $m == heart12 ]]; then
+    # aCG's binary matrix, the dataset's partitions and aCG's default
+    # b = 1 (env.sh; pieces from partition_heart.sbatch).
+    ACG_INPUT=(--binary "$HEART_MATRIX")
+    PARTITION_FILE=$(printf "%s/heart12_uniform_backward_dt0100_fe_A_rcm_%04d_parts.mtx" \
+      "$CARDIAC/partitions" "$GPUS")
+    [[ -f $PARTITION_FILE ]] || PARTITION_FILE=$HEART/${PARTITION_FILE##*/}
+    TRITON_SOURCE=("$HEART/heart12-parts$GPUS")
+    TRITON_B=ones
+  else
+    ACG_INPUT=("$MATRICES/$m/$m.mtx" "$MATRICES/$m/b.mtx")
+    PARTITION_FILE=$MATRICES/$m/parts/$m-parts$GPUS.mtx
+    TRITON_SOURCE=("$MATRICES/$m/parts/$m-parts$GPUS")
+    ((GPUS == 1)) && TRITON_SOURCE=("$MATRICES/$m/$m.mtx" --partition slabs)
+    TRITON_B=$MATRICES/$m/b.mtx
+  fi
+}
+
 acg() {  # acg <comm args> <iterations> <rtol> [prefix...]: artifact aCG
   # (ACG_BIN and SOLVER, if set, pick another binary and solver)
   local comm=$1 iterations=$2 rtol=$3; shift 3
   local partition=()
-  ((GPUS > 1)) && partition=(--partition="$MATRICES/$m/parts/$m-parts$GPUS.mtx")
+  ((GPUS > 1)) && partition=(--partition="$PARTITION_FILE")
   (
     # The artifact's environment (NVHPC 25.5, HPC-X Open MPI and its NCCL).
     module purge >/dev/null 2>&1
@@ -105,7 +127,7 @@ acg() {  # acg <comm args> <iterations> <rtol> [prefix...]: artifact aCG
       /bin/sh -c '"$0" "$@"; exit 0' \
       "${ACG_BIN:-$ARTIFACT/bin/acg-cuda}" --solver "${SOLVER:-$ACG_SOLVER}" \
       $comm "${partition[@]}" --max-iterations "$iterations" \
-      --residual-rtol "$rtol" --numfmt %.17g -v "$MATRICES/$m/$m.mtx" "$MATRICES/$m/b.mtx"
+      --residual-rtol "$rtol" --numfmt %.17g -v "${ACG_INPUT[@]}"
   )
 }
 COMM_2S="--comm nccl"
@@ -115,13 +137,12 @@ triton() {  # triton <program> <iterations> <tol> [prefix...] -- [cg_dist args..
   local program=$1 iterations=$2 tol=$3; shift 3
   local prefix=()
   while [[ $1 != -- ]]; do prefix+=("$1"); shift; done; shift
-  local source=("$MATRICES/$m/parts/$m-parts$GPUS")
-  ((GPUS == 1)) && source=("$MATRICES/$m/$m.mtx" --partition slabs)
   srun --ntasks="$GPUS" mn5/rank.sh "${prefix[@]}" python "$program" \
-    "${source[@]}" --b "$MATRICES/$m/b.mtx" --tol "$tol" --maxiter "$iterations" "$@"
+    "${TRITON_SOURCE[@]}" --b "$TRITON_B" --tol "$tol" --maxiter "$iterations" "$@"
 }
 
 for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
+ inputs
  for VARIANT in $VARIANTS; do
   case $VARIANT in
     rr) SUFFIX=-rr; ACG_SOLVER=acg-pipelined-bicgstab-rr; unset ACG_BICGSTAB_RR_PERIOD ;;

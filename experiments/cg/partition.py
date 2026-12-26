@@ -100,7 +100,8 @@ def read_partition(path, rows=None) -> np.ndarray:
         while line.startswith("%"):
             line = f.readline()
         size = int(line.split()[0])
-        part_of = np.loadtxt(f, dtype=np.int64, ndmin=1, max_rows=size)
+        # NumPy's C text parser (np.loadtxt takes minutes on 10^8 rows).
+        part_of = np.fromfile(f, dtype=np.int64, count=size, sep=" ")
     if part_of.size != size:
         raise ValueError(f"{path}: expected {size} entries, read "
                          f"{part_of.size}")

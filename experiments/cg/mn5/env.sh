@@ -14,6 +14,11 @@ WORK=${WORK:-/gpfs/scratch/etur02/koc037305/cg-scaling}
 CODE=${CODE:-$ABOLETH/experiments/cg}
 ACG=$WORK/acg-build/acg-cuda
 MATRICES=$WORK/matrices
+# The cardiac dataset (aCG's binary matrices and mtxpartition partitions)
+# and heart12's per-rank pieces for the Triton solvers (partition_heart.sbatch).
+CARDIAC=${CARDIAC:-/gpfs/scratch/etur02/dataset/cardiacep}
+HEART_MATRIX=$CARDIAC/mtxbin32/heart12_uniform_backward_dt0100_fe_A_rcm.mtxbin32
+HEART=${HEART:-$PROJECT/matrices/heart12}
 RESULTS=${RESULTS:-$PROJECT/cg-results}
 LOGS=${LOGS:-$PROJECT/cg-logs}
 
