@@ -28,6 +28,14 @@
 #                       mn5/build_acg_graph.sh into ACG_GRAPH_BIN
 #   triton-bicgstab$SUFFIX, triton-bicgstab$SUFFIX-graph
 #                       bicgstab_pipelined.py and bicgstab_pipelined_graph.py
+#   triton-bicgstab-aboleth$SUFFIX, triton-bicgstab-aboleth$SUFFIX-graph
+#                       bicgstab_pipelined_aboleth.py and its graph version
+#                       (the same solver with Aboleth Tier 2 communication)
+#
+# The four Triton runs share one SpMV tuning (the first writes
+# spmv-configs$SUFFIX.json, the others read it), so NCCL and Aboleth sum in
+# the same order; the job checks that they give the same bits, eager
+# against eager and graph against graph, then deletes their x.npy.
 #
 # The baseline aCG has no BiCGStab, so aCG here is the SC'26 artifact's
 # build (aCG 5ff8adb, NVHPC 25.5), run as pipelined_compare.sbatch runs it.
@@ -120,7 +128,9 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
     plain) SUFFIX=; ACG_SOLVER=acg-pipelined-bicgstab; export ACG_BICGSTAB_RR_PERIOD=0 ;;
   esac
   PROGRAMS=(triton-bicgstab$SUFFIX:bicgstab_pipelined.py
-            triton-bicgstab$SUFFIX-graph:bicgstab_pipelined_graph.py)
+            triton-bicgstab$SUFFIX-graph:bicgstab_pipelined_graph.py
+            triton-bicgstab-aboleth$SUFFIX:bicgstab_pipelined_aboleth.py
+            triton-bicgstab-aboleth$SUFFIX-graph:bicgstab_pipelined_aboleth_graph.py)
   ACG_NAME=acgbicg$SUFFIX
   out=$RESULTS/$m/np$GPUS/bicgstab
   prof=$out/profile
@@ -150,11 +160,29 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
         acg "${!comm}" "$ITERATIONS" 0 > /dev/null 2> "$out/$ACG_NAME-graph-$s.log"
       echo "$ACG_NAME-graph-$s exit $?: $(grep -h 'total solver time' "$out/$ACG_NAME-graph-$s.log")"
     done
+    rm -f "$out/spmv-configs$SUFFIX.json"
     for entry in "${PROGRAMS[@]}"; do
       name=${entry%%:*}
-      triton "${entry#*:}" "$ITERATIONS" 0 -- --out "$out/$name" > "$out/$name.log" 2>&1
+      triton "${entry#*:}" "$ITERATIONS" 0 -- \
+        --spmv-configs "$out/spmv-configs$SUFFIX.json" --out "$out/$name" \
+        > "$out/$name.log" 2>&1
       echo "$name exit $?: $(grep -h 'ranks=' "$out/$name.log")"
     done
+    grep -h "aboleth peers" "$out/triton-bicgstab-aboleth$SUFFIX.log" | head -1 | cut -c1-200
+    for kind in "" -graph; do
+      a=$out/triton-bicgstab$SUFFIX$kind b=$out/triton-bicgstab-aboleth$SUFFIX$kind
+      [[ -s $a/x.npy && -s $b/x.npy ]] || continue
+      python - "$a" "$b" <<'PY'
+import sys
+import numpy as np
+a, b = sys.argv[1:3]
+same = all(np.array_equal(np.load(f"{a}/{n}"), np.load(f"{b}/{n}"))
+           for n in ("x.npy", "history.npy"))
+print(f"{a.rsplit('/', 1)[1]} and {b.rsplit('/', 1)[1]}: "
+      f"{'same bits' if same else 'DIFFERENT'}")
+PY
+    done
+    rm -f "$out"/triton-bicgstab*/x.npy  # large; the comparison is done
   fi
 
   if [[ $STEPS == *" converge "* ]]; then

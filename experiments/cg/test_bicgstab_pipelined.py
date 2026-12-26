@@ -280,6 +280,10 @@ class OneRankTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.device_count() >= 2, "needs 2 GPUs")
 class SeveralRanksTest(unittest.TestCase):
+    # (script, solver name): the eager solver, then its graph version.
+    scripts = (("bicgstab_pipelined.py", "triton-acg-pipelined-bicgstab-rr"),
+               ("bicgstab_pipelined_graph.py",
+                "triton-acg-pipelined-bicgstab-rr-graph"))
 
     def run_dist(self, script, ranks, spec, part_of, tol, maxiter, out):
         parts = out / "parts.mtx"
@@ -302,10 +306,7 @@ class SeveralRanksTest(unittest.TestCase):
     def check(self, ranks, spec, part_of, tol=1e-10, maxiter=500):
         x0, k0, history0 = reference(spec, tol, maxiter, RANKS_RR_PERIOD)
         outs = []
-        for script, solver in (
-                ("bicgstab_pipelined.py", "triton-acg-pipelined-bicgstab-rr"),
-                ("bicgstab_pipelined_graph.py",
-                 "triton-acg-pipelined-bicgstab-rr-graph")):
+        for script, solver in self.scripts:
             with tempfile.TemporaryDirectory() as out:
                 result, x, history = self.run_dist(
                     script, ranks, spec, part_of, tol, maxiter,

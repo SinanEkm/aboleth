@@ -1,0 +1,435 @@
+"""Multi-GPU pipelined BiCGStab in Triton with its communication compiled
+by Aboleth (Tier 2).
+
+    torchrun --standalone --nproc-per-node 4 \\
+        experiments/cg/bicgstab_pipelined_aboleth.py \\
+        ~/matrices/Serena/parts/Serena-parts4 \\
+        --b ~/matrices/Serena/Serena-fixed-10000/b.mtx --tol 1e-9 --out DIR
+
+bicgstab_pipelined.py's solver (aCG's `acg-pipelined-bicgstab-rr`: the same
+kernels, streams, order and residual replacement) with an Exchange whose
+halo and reductions are Aboleth operations inside the Triton kernels instead
+of calls into NCCL's device API; bicgstab_pipelined_aboleth_graph.py is the
+CUDA-graph version.
+
+  halo      cg_pipelined_aboleth's send and wait kernels, for z's and w's
+            ghosts: pack each neighbour's border values into the send area,
+            `aboleth.put` them into the neighbour's ghosts and
+            `aboleth.signal` the epoch (device counters) into its flag.
+  reduction up to 8 values (BiCGStab reduces 1, 2 or 5), staged in the
+            arena and sent with `aboleth.put` and `aboleth.signal`: all to
+            all, a butterfly, or on several nodes a gather to each node's
+            local rank 0, a butterfly between those leaders and a broadcast,
+            as bicgstab_pipelined's NCCL kernels. The sums are taken in the
+            same order, so the results match bicgstab_pipelined.py bit for
+            bit (given the same SpMV configurations).
+
+As in cg_pipelined_aboleth.py, each kernel is compiled for one transport, so
+communication that spans P2P and RDMA is one launch per transport, inside
+`world.compilation(peers=...)`. ABOLETH_CG_TRANSPORT=rdma (or proxy)
+connects every peer with that transport instead.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import sys
+
+import aboleth as _aboleth  # noqa: F401  (configures the plugin before Triton)
+import torch
+import torch.distributed as dist
+import triton
+import triton.language as tl
+
+import aboleth.language as aboleth
+from aboleth.bootstrap import TorchDistributedBootstrap
+from aboleth.world import World
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "gin"))
+
+import bicgstab_pipelined as bp  # noqa: E402
+import cg_dist  # noqa: E402
+from bicgstab_pipelined import (CHANNEL_A, CHANNEL_B, HALO_W, HALO_Z,  # noqa: E402
+                                LANES)
+from cg_gin import SEND_BLOCK  # noqa: E402
+import cg_pipelined_aboleth  # noqa: E402
+from cg_pipelined_aboleth import halo_send_kernel, halo_wait_kernel  # noqa: E402
+
+
+@triton.jit
+def _send_values(endpoints, arena_table, arena, key, peer, vals, mask,
+                 STAGE, slot, flag, use, VALUES: tl.constexpr):
+    """Stage vals in this rank's arena at element STAGE, put VALUES of them
+    into `peer`'s arena at element `slot`, then signal `use` into its flag
+    `flag` (an element index of the arena as uint64)."""
+    lanes = tl.arange(0, 8)
+    source = arena + STAGE
+    tl.store(source + lanes, vals, mask=mask)
+    ep = aboleth.endpoint(endpoints, peer)
+    dst = aboleth.remote(arena_table, peer, tl.int64)
+    flags = aboleth.remote(arena_table, peer, tl.uint64)
+    src = aboleth.region(source.to(tl.pointer_type(tl.uint8), bitcast=True),
+                         key)
+    t = aboleth.put(ep, dst.at(slot), src, VALUES * 8)
+    s = aboleth.signal(ep, flags.at(flag), use, after=t)
+    aboleth.wait(s)
+
+
+@triton.jit
+def reduce_all_kernel(endpoints, arena_table, arena, key, counters, value,
+                      RANK: tl.constexpr, SIZE: tl.constexpr,
+                      CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
+                      FLAGS: tl.constexpr, VALUES: tl.constexpr):
+    """value[:VALUES] = the sums over ranks (any number of them): every rank
+    puts its values into slot RANK of every other, then sums the slots in
+    rank order, as bicgstab_pipelined.allreduce_all_kernel."""
+    use = tl.load(counters + CHANNEL) + 1
+    tl.store(counters + CHANNEL, use)
+    lanes = tl.arange(0, 8)
+    m = lanes < VALUES
+    vals = tl.load(value + lanes, mask=m, other=0.0)
+    slots = arena + SLOTS
+    flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
+    tl.store(slots + 8 * RANK + lanes, vals, mask=m)
+    for q in tl.static_range(SIZE):
+        if q != RANK:
+            _send_values(endpoints, arena_table, arena, key, q, vals, m,
+                         SLOTS + 8 * (SIZE + RANK), SLOTS + 8 * RANK,
+                         FLAGS + RANK, use, VALUES)
+    for q in tl.static_range(SIZE):
+        if q != RANK:
+            aboleth.wait_signal(flags + q, use)
+    total = tl.load(slots + lanes, mask=m, other=0.0, volatile=True)
+    for q in tl.static_range(1, SIZE):
+        total += tl.load(slots + 8 * q + lanes, mask=m, other=0.0,
+                         volatile=True)
+    tl.store(value + lanes, total, mask=m)
+
+
+@triton.jit
+def reduce_butterfly_kernel(endpoints, arena_table, arena, key, counters,
+                            value, RANK: tl.constexpr, SIZE: tl.constexpr,
+                            CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
+                            FLAGS: tl.constexpr, ROUNDS: tl.constexpr,
+                            VALUES: tl.constexpr):
+    """Recursive doubling (a power of two of ranks): in round j, exchange
+    the running values with rank ^ 2**j (into slot and flag j) and add."""
+    use = tl.load(counters + CHANNEL) + 1
+    tl.store(counters + CHANNEL, use)
+    lanes = tl.arange(0, 8)
+    m = lanes < VALUES
+    vals = tl.load(value + lanes, mask=m, other=0.0)
+    slots = arena + SLOTS
+    flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
+    for j in tl.static_range(ROUNDS):
+        _send_values(endpoints, arena_table, arena, key, RANK ^ (1 << j),
+                     vals, m, SLOTS + 8 * (SIZE + j), SLOTS + 8 * j,
+                     FLAGS + j, use, VALUES)
+        aboleth.wait_signal(flags + j, use)
+        vals = vals + tl.load(slots + 8 * j + lanes, mask=m, other=0.0,
+                              volatile=True)
+    tl.store(value + lanes, vals, mask=m)
+
+
+@triton.jit
+def reduce_gather_kernel(endpoints, arena_table, arena, key, counters, value,
+                         LEADER: tl.constexpr, LSA_RANK: tl.constexpr,
+                         SIZE: tl.constexpr, CHANNEL: tl.constexpr,
+                         SLOTS: tl.constexpr, FLAGS: tl.constexpr,
+                         LSA_SIZE: tl.constexpr, VALUES: tl.constexpr):
+    """Hierarchical reduction, step 1 (P2P): local ranks put their values
+    into slot LSA_RANK of the node leader (local rank 0), which adds them in
+    local-rank order to its own."""
+    use = tl.load(counters + CHANNEL) + 1
+    lanes = tl.arange(0, 8)
+    m = lanes < VALUES
+    vals = tl.load(value + lanes, mask=m, other=0.0)
+    if LSA_RANK != 0:
+        _send_values(endpoints, arena_table, arena, key, LEADER, vals, m,
+                     SLOTS + 8 * (SIZE + LSA_RANK), SLOTS + 8 * LSA_RANK,
+                     FLAGS + LSA_RANK, use, VALUES)
+    else:
+        slots = arena + SLOTS
+        flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
+        for local in tl.static_range(1, LSA_SIZE):
+            aboleth.wait_signal(flags + local, use)
+            vals = vals + tl.load(slots + 8 * local + lanes, mask=m,
+                                  other=0.0, volatile=True)
+        tl.store(value + lanes, vals, mask=m)
+
+
+@triton.jit
+def reduce_leaders_kernel(endpoints, arena_table, arena, key, counters,
+                          value, NODE: tl.constexpr, SIZE: tl.constexpr,
+                          CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
+                          FLAGS: tl.constexpr, LSA_SIZE: tl.constexpr,
+                          NODE_ROUNDS: tl.constexpr, VALUES: tl.constexpr):
+    """Step 2 (RDMA, leaders only): butterfly between the node leaders,
+    round j into slot and flag LSA_SIZE + j."""
+    use = tl.load(counters + CHANNEL) + 1
+    lanes = tl.arange(0, 8)
+    m = lanes < VALUES
+    vals = tl.load(value + lanes, mask=m, other=0.0)
+    slots = arena + SLOTS
+    flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
+    for j in tl.static_range(NODE_ROUNDS):
+        partner = (NODE ^ (1 << j)) * LSA_SIZE
+        _send_values(endpoints, arena_table, arena, key, partner, vals, m,
+                     SLOTS + 8 * (SIZE + LSA_SIZE + j),
+                     SLOTS + 8 * (LSA_SIZE + j), FLAGS + LSA_SIZE + j, use,
+                     VALUES)
+        aboleth.wait_signal(flags + LSA_SIZE + j, use)
+        vals = vals + tl.load(slots + 8 * (LSA_SIZE + j) + lanes, mask=m,
+                              other=0.0, volatile=True)
+    tl.store(value + lanes, vals, mask=m)
+
+
+@triton.jit
+def reduce_broadcast_kernel(endpoints, arena_table, arena, key, counters,
+                            value, LEADER: tl.constexpr,
+                            LSA_RANK: tl.constexpr, SIZE: tl.constexpr,
+                            CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
+                            FLAGS: tl.constexpr, LSA_SIZE: tl.constexpr,
+                            VALUES: tl.constexpr):
+    """Step 3 (P2P): the leader puts the sums into slot 0 of every local
+    rank, which waits for them; then every rank counts the use."""
+    use = tl.load(counters + CHANNEL) + 1
+    lanes = tl.arange(0, 8)
+    m = lanes < VALUES
+    if LSA_RANK == 0:
+        vals = tl.load(value + lanes, mask=m, other=0.0)
+        for local in tl.static_range(1, LSA_SIZE):
+            _send_values(endpoints, arena_table, arena, key, LEADER + local,
+                         vals, m, SLOTS + 8 * SIZE, SLOTS, FLAGS, use,
+                         VALUES)
+    else:
+        flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
+        aboleth.wait_signal(flags, use)
+        tl.store(value + lanes, tl.load(arena + SLOTS + lanes, mask=m,
+                                        other=0.0, volatile=True), mask=m)
+    tl.store(counters + CHANNEL, use)
+
+
+class Exchange:
+    """One registered arena per rank, the Aboleth World connecting the
+    ranks, and the halo tables, for pipelined BiCGStab; the interface of
+    bicgstab_pipelined.Exchange.
+
+    Arena (float64 elements, every region sized to the max across ranks;
+    the layout of bicgstab_pipelined.Exchange's window):
+      [z: owned, ghosts][w: owned, ghosts]       (V each)
+      [send area of z][send area of w]           (S each)
+      [channel A slots][channel B slots]         (2 * size slots of 8 each:
+                                                  received, then staged)
+      [flags (uint64): halo z, halo w, A, B — size each]
+    Flags keep counting across solves, with the epochs and channel uses in
+    counters (bicgstab_pipelined's indices).
+    """
+
+    def __init__(self, part, device):
+        rank, size = dist.get_rank(), dist.get_world_size()
+        self.rank, self.size = rank, size
+        h = part.halo
+        sizes = torch.tensor([part.owned + part.ghosts,
+                              max(1, int(h.send_counts.sum()))],
+                             device=device)
+        dist.all_reduce(sizes, op=dist.ReduceOp.MAX)
+        vsize, send_size = (int(v) for v in sizes.tolist())
+        self.region = (0, vsize)  # z, w
+        self.send_offsets = (2 * vsize, 2 * vsize + send_size)
+        slots_a = 2 * vsize + 2 * send_size
+        slots_b = slots_a + LANES * 2 * size
+        flags = slots_b + LANES * 2 * size
+        self.slots = {CHANNEL_A: slots_a, CHANNEL_B: slots_b}
+        self.halo_flags = (flags, flags + size)
+        self.flags = {CHANNEL_A: flags + 2 * size, CHANNEL_B: flags + 3 * size}
+        self.arena = torch.zeros(flags + 4 * size, dtype=torch.float64,
+                                 device=device)
+        arena = self.arena
+        self.vectors = tuple(arena[o:o + part.owned] for o in self.region)
+        self.full = tuple(arena[o:o + part.owned + part.ghosts]
+                          for o in self.region)
+        self.outer_views = tuple(
+            arena[o + part.interior:o + part.owned + part.ghosts]
+            for o in self.region)
+
+        # An Aboleth World needs two ranks; one rank communicates nothing.
+        self.world = self.table = None
+        transport_of = {}
+        if size > 1:
+            local = device.index if device.index is not None else 0
+            self.world = World(
+                rank, size, device=local,
+                bootstrap=TorchDistributedBootstrap(dist.group.WORLD))
+            self.world.connect_all(
+                transport=os.environ.get("ABOLETH_CG_TRANSPORT", "auto"))
+            registration = self.world.register(arena)
+            self.table = self.world.exchange_regions(
+                {"arena": self.world.region("arena", registration, arena)},
+                tag="bicgstab-pipelined")
+            self.key = self.table.local("arena").lkey
+            self.endpoints = self.table.endpoint_handles
+            self.arena_table = self.table.regions("arena")
+            transport_of = dict(self.world.transport_geography)
+        self.partitions = {}  # transport -> peers
+        for peer, transport in sorted(transport_of.items()):
+            if peer != rank:
+                self.partitions.setdefault(transport, []).append(peer)
+        summary = [None] * size
+        dist.all_gather_object(summary, {t: len(p) for t, p in
+                                         self.partitions.items()})
+        if rank == 0 and size > 1:
+            print("aboleth peers per transport, by rank: " + "; ".join(
+                f"{q}: " + ", ".join(f"{n} {t}" for t, n in sorted(m.items()))
+                for q, m in enumerate(summary)), file=sys.stderr, flush=True)
+        # Kernels with no endpoint (the halo wait) compile in any partition.
+        self.any_peers = next(iter(self.partitions.values()), None)
+
+        # Halo tables, one per transport and vector: where this rank's block
+        # goes in each neighbour's z and w ghosts.
+        offsets = {int(q): part.owned + int(h.recv_offsets[i])
+                   for i, q in enumerate(h.neighbours)}
+        everyone = [None] * size
+        dist.all_gather_object(everyone, offsets)
+        rows = {}
+        for i, q in enumerate(h.neighbours):
+            qi = int(q)
+            base = everyone[qi][rank]
+            start, count = int(h.send_offsets[i]), int(h.send_counts[i])
+            rows.setdefault(transport_of[qi], []).append(
+                (qi, start, count, base))
+        self.neighbours = len(h.neighbours)
+        self.halo_parts = []  # (peers, table of z, table of w)
+        for transport, entries in sorted(rows.items()):
+            self.halo_parts.append(([e[0] for e in entries], *(
+                torch.tensor([(e[0], e[1], e[2], 8 * (region + e[3]))
+                              for e in entries], dtype=torch.int64,
+                             device=device)
+                for region in self.region)))
+        self.neighbour_list = torch.tensor(
+            [int(q) for q in h.neighbours] or [0], dtype=torch.int32,
+            device=device)
+        self.send_index = torch.from_numpy(h.send_index).to(device)
+
+        self.hier = self._hierarchical_layout(transport_of)
+        self.rounds = None
+        if self.hier is None and size > 1 and len(self.partitions) > 1:
+            raise NotImplementedError(
+                "a mixed-transport world needs uniform P2P nodes, a power "
+                "of two of them, for the hierarchical reduction")
+        if self.hier is None and size & (size - 1) == 0:
+            self.rounds = size.bit_length() - 1
+        self.counters = torch.zeros(5, dtype=torch.int64, device=device)
+
+    # The same node layout test as the CG exchange (it reads rank, size).
+    _hierarchical_layout = cg_pipelined_aboleth.Exchange._hierarchical_layout
+
+    def close(self):
+        if self.world is not None:
+            self.table.close()
+            self.world.close()
+
+    def _compiled(self, peers):
+        return self.world.compilation(peers=peers)
+
+    def halo_send(self, which: int):
+        """Send the border of z (which = 0) or w (1) into the neighbours'
+        ghosts, with the epoch in counters."""
+        for peers, *tables in self.halo_parts:
+            with self._compiled(peers):
+                halo_send_kernel[(len(peers),)](
+                    self.endpoints, self.arena_table, self.arena, self.key,
+                    self.counters, self.vectors[which], self.send_index,
+                    tables[which], SLOT=(HALO_Z, HALO_W)[which],
+                    SEND=self.send_offsets[which],
+                    FLAGS=self.halo_flags[which], RANK=self.rank,
+                    BLOCK=SEND_BLOCK, num_warps=4)
+
+    def halo_wait(self, which: int):
+        """Wait until every neighbour's border of z (0) or w (1) is in."""
+        if self.neighbours:
+            with self._compiled(self.any_peers):
+                halo_wait_kernel[(self.neighbours,)](
+                    self.arena, self.counters, self.neighbour_list,
+                    SLOT=(HALO_Z, HALO_W)[which],
+                    FLAGS=self.halo_flags[which], num_warps=1)
+
+    def allreduce(self, value, channel: int, values: int):
+        """value[:values] = the sums over ranks. Nothing to do on one rank
+        (as aCG, which skips its allreduce)."""
+        if self.size == 1:
+            return value
+        common = dict(SIZE=self.size, CHANNEL=channel,
+                      SLOTS=self.slots[channel], FLAGS=self.flags[channel],
+                      VALUES=values, num_warps=1)
+        args = (self.endpoints, self.arena_table, self.arena, self.key,
+                self.counters, value)
+        if self.hier is None:
+            with self._compiled(self.any_peers):
+                if self.rounds is not None:
+                    reduce_butterfly_kernel[(1,)](
+                        *args, RANK=self.rank, ROUNDS=self.rounds, **common)
+                else:
+                    reduce_all_kernel[(1,)](*args, RANK=self.rank, **common)
+            return value
+        node, lsa_rank, lsa, node_rounds = self.hier
+        leader = node * lsa
+        local_peers = [p for p in range(leader, leader + lsa)
+                       if p != self.rank]
+        node_peers = [(node ^ (1 << j)) * lsa for j in range(node_rounds)]
+        with self._compiled(local_peers):
+            reduce_gather_kernel[(1,)](
+                *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,
+                **common)
+        if lsa_rank == 0:
+            with self._compiled(node_peers):
+                reduce_leaders_kernel[(1,)](
+                    *args, NODE=node, LSA_SIZE=lsa, NODE_ROUNDS=node_rounds,
+                    **common)
+        with self._compiled(local_peers):
+            reduce_broadcast_kernel[(1,)](
+                *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,
+                **common)
+        return value
+
+
+_exchanges: dict[int, tuple[object, Exchange]] = {}
+
+
+def exchange_for(part, device) -> Exchange:
+    entry = _exchanges.get(id(part))
+    if entry is not None and entry[0] is part:
+        return entry[1]
+    ex = Exchange(part, device)
+    _exchanges[id(part)] = (part, ex)
+    return ex
+
+
+def close_exchanges() -> None:
+    """Destroy every cached Exchange (collective)."""
+    while _exchanges:
+        _, (_, ex) = _exchanges.popitem()
+        ex.close()
+
+
+def solve(spmv, b, tol, maxiter, graph=False, **replacement):
+    """bicgstab_pipelined.solve with the Aboleth exchange (and its graph,
+    rr_period and rr_maxit)."""
+    return bp.solve(spmv, b, tol, maxiter, graph=graph,
+                    make_exchange=exchange_for, **replacement)
+
+
+def warmup(spmv, b, tol, maxiter):
+    """Compile the kernels and connect the World kernel by kernel, with a
+    replacement after iteration 1."""
+    bp.warmup(spmv, b, tol, maxiter, make_exchange=exchange_for)
+
+
+def solver_name(graph=False) -> str:
+    return bp.solver_name(graph).replace("bicgstab", "bicgstab-aboleth", 1)
+
+
+if __name__ == "__main__":
+    sys.exit(cg_dist.main(solve=solve, warmup=warmup,
+                          solver=solver_name(), cleanup=close_exchanges))

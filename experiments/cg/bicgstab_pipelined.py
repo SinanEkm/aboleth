@@ -549,18 +549,21 @@ def replaces(k: int, period: int, maxit: int) -> bool:
 
 
 def solve(spmv: Spmv, b, tol, maxiter, graph=False, rr_period=None,
-          rr_maxit=None):
+          rr_maxit=None, make_exchange=None):
     """Pipelined BiCGStab from x0 = 0; returns (x[:owned], iterations,
     history) as cg_dist.solve does, history being r_0.r_0 and then r.r
     after each iteration. With graph=True each iteration is a CUDA graph
     replay (the graphs are captured here, inside the timed solve).
-    rr_period and rr_maxit default to RR_PERIOD and RR_MAXIT."""
+    rr_period and rr_maxit default to RR_PERIOD and RR_MAXIT.
+    make_exchange(part, device) gives the Exchange (default exchange_for:
+    NCCL's device API); bicgstab_pipelined_aboleth.py passes one with the
+    same interface whose communication Aboleth compiles."""
     rr_period = RR_PERIOD if rr_period is None else rr_period
     rr_maxit = RR_MAXIT if rr_maxit is None else rr_maxit
     part = spmv.part
     owned = part.owned
     device = b.device
-    ex = exchange_for(part, device)
+    ex = (make_exchange or exchange_for)(part, device)
     grid = acg_kernels.vector_grid(device, owned)
     programs = grid[0]
     stream = torch.cuda.current_stream(device)
@@ -762,10 +765,11 @@ def solve(spmv: Spmv, b, tol, maxiter, graph=False, rr_period=None,
     return x, k, torch.tensor(history, dtype=torch.float64)
 
 
-def warmup(spmv, b, tol, maxiter):
+def warmup(spmv, b, tol, maxiter, make_exchange=None):
     """Compile the kernels and connect NCCL kernel by kernel, with a
     replacement after iteration 1 (aCG warms its -rr SpMVs up too)."""
-    solve(spmv, b, tol, maxiter, rr_period=1, rr_maxit=2)
+    solve(spmv, b, tol, maxiter, rr_period=1, rr_maxit=2,
+          make_exchange=make_exchange)
 
 
 def solver_name(graph=False) -> str:
