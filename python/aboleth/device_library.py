@@ -22,6 +22,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import pathlib
 import shutil
 import subprocess
@@ -80,11 +81,37 @@ def _nvcc() -> str | None:
     return shutil.which("nvcc")
 
 
-def _llvm_link() -> str | None:
+def _llvm_major(tool: str) -> str | None:
+    """The LLVM major version `tool --version` reports, if any."""
     try:
-        return _llvm_tool("llvm-link")
+        result = subprocess.run([tool, "--version"], capture_output=True,
+                                text=True, check=False)
+    except OSError:
+        return None
+    match = re.search(r"LLVM version (\d+)", result.stdout)
+    return match.group(1) if match else None
+
+
+def _llvm_link() -> str | None:
+    """An llvm-link that reads this build's bitcode, else None.
+
+    One found on PATH may belong to an older system LLVM (Triton's own
+    distribution ships none), which rejects the newer bitcode; such a
+    linker counts as missing unless explicitly configured."""
+    try:
+        linker = _llvm_tool("llvm-link")
     except FileNotFoundError:
         return None
+    if os.environ.get("ABOLETH_LLVM_LLVM-LINK"):
+        return linker
+    try:
+        opt = _llvm_tool("opt")
+    except FileNotFoundError:
+        return linker
+    expected = _llvm_major(opt)
+    if expected is not None and _llvm_major(linker) != expected:
+        return None
+    return linker
 
 
 def _run(command, cwd=None) -> None:
