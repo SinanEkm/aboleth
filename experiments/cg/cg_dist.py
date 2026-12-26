@@ -375,6 +375,10 @@ def parse_args(argv=None):
                         metavar="BMxBK/wW", help="skip tuning the inner SpMV")
     parser.add_argument("--spmv-outer", type=cg.parse_spmv_config,
                         metavar="BMxBK/wW", help="skip tuning the outer SpMV")
+    parser.add_argument("--spmv-configs", metavar="FILE", help="every "
+                        "rank's SpMV configurations: read from FILE if it "
+                        "exists, else tuned and written to it (so two runs "
+                        "sum in the same order)")
     parser.add_argument("--acg-x", help="aCG's x (MatrixMarket) to compare "
                         "with")
     parser.add_argument("--nvtx", action="store_true",
@@ -418,10 +422,23 @@ def _run_main(args, rank, world, device, solve, warmup, solver) -> int:
     say(f"loaded {world} piece(s) of {part.inner.name.rsplit('.', 2)[0]} "
         f"in {time.perf_counter() - start:.1f}s")
 
+    shared = None
+    if args.spmv_configs and os.path.exists(args.spmv_configs):
+        with open(args.spmv_configs) as f:
+            shared = json.load(f)
+        if len(shared) != world:
+            raise SystemExit(f"{args.spmv_configs} holds {len(shared)} "
+                             f"ranks' configurations, not {world}")
+        args.spmv_inner = cg.parse_spmv_config(shared[rank][0])
+        if shared[rank][1] != "None":
+            args.spmv_outer = cg.parse_spmv_config(shared[rank][1])
     inner, outer = configure(args, part)
     spmv = Spmv(part, inner, outer)
     configs = [None] * world
     dist.all_gather_object(configs, f"{inner} {outer}")
+    if args.spmv_configs and shared is None and rank == 0:
+        with open(args.spmv_configs, "w") as f:
+            json.dump([c.split() for c in configs], f)
     for r, c in enumerate(configs):
         say(f"rank {r}: spmv inner/outer {c}")
 
