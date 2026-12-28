@@ -58,7 +58,8 @@
 # Nsight Systems traces of PROFILE_ITERATIONS (500) iterations, one report
 # per rank (not on 1 GPU), of the solvers in PROFILE_SOLVERS (default
 # "acg acg-graph triton": eager aCG, graph aCG, both Triton versions; add
-# "aboleth" for the Aboleth versions). SKIP_ACG=1 leaves out the aCG timing
+# "aboleth" for the Aboleth versions, "aboleth-inplace" for them with
+# ABOLETH_CG_STREAMS=0). SKIP_ACG=1 leaves out the aCG timing
 # runs, INPLACE=1 adds the Aboleth versions with ABOLETH_CG_STREAMS=0, and
 # OUT_TAG=-x writes to $RESULTS/<matrix>/np<GPUS>/bicgstab-x. The artifact's acg-cuda writes no x, so its runs
 # are compared by their residuals. Outputs go to $RESULTS (env.sh; default
@@ -256,19 +257,21 @@ PY
   # The Triton solvers: NCCL GIN (triton-*) and Aboleth (aboleth-*), eager
   # and graph (traced node by node), sharing the time step's SpMV tuning
   # (or the first profiled run's).
-  for kind in triton aboleth; do
+  # aboleth-inplace: the Aboleth versions with ABOLETH_CG_STREAMS=0.
+  for kind in triton aboleth aboleth-inplace; do
     [[ $PROFILE_SOLVERS == *" $kind "* ]] || continue
     eager=bicgstab_pipelined.py graph=bicgstab_pipelined_graph.py
-    [[ $kind == aboleth ]] && eager=bicgstab_pipelined_aboleth.py \
+    [[ $kind == aboleth* ]] && eager=bicgstab_pipelined_aboleth.py \
       graph=bicgstab_pipelined_aboleth_graph.py
     for run in eager:$eager nodes:$graph; do
       name=$kind-${run%%:*}$SUFFIX
       graph_trace=()
       [[ ${run%%:*} == nodes ]] && graph_trace=(--cuda-graph-trace=node)
-      triton "${run#*:}" "$PROFILE_ITERATIONS" 0 nsys profile \
-        --trace=cuda,nvtx,osrt "${graph_trace[@]}" --sample=none --cpuctxsw=none \
-        --force-overwrite=true -o "$prof/$name.%q{SLURM_PROCID}" -- --nvtx \
-        --spmv-configs "$out/spmv-configs$SUFFIX.json" > "$prof/$name.log" 2>&1
+      (if [[ $kind == *-inplace ]]; then export ABOLETH_CG_STREAMS=0; fi
+       triton "${run#*:}" "$PROFILE_ITERATIONS" 0 nsys profile \
+         --trace=cuda,nvtx,osrt "${graph_trace[@]}" --sample=none --cpuctxsw=none \
+         --force-overwrite=true -o "$prof/$name.%q{SLURM_PROCID}" -- --nvtx \
+         --spmv-configs "$out/spmv-configs$SUFFIX.json" > "$prof/$name.log" 2>&1)
       echo "$name profile exit $?: $(grep -h 'ranks=' "$prof/$name.log")"
     done
   done

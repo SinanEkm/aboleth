@@ -9,7 +9,8 @@ Every solver found in the directory is reported: aCG eager
 (acgbicg-rr-{2s,3s}), aCG with CUDA graphs (acgbicg-rr-graph-{2s,3s}),
 Triton eager (triton-eager-rr) and Triton with CUDA graphs
 (triton-nodes-rr), and the same with Aboleth communication
-(aboleth-eager-rr, aboleth-nodes-rr). The graphs are traced node by node
+(aboleth-eager-rr, aboleth-nodes-rr; aboleth-inplace-* with
+ABOLETH_CG_STREAMS=0). The graphs are traced node by node
 (--cuda-graph-trace=node), so their kernels show up one by one.
 
 Iterations start at the first update of the iteration (aCG's p, s, z
@@ -120,7 +121,8 @@ ORDER = ["iterations", "wall", "wall, median", "GPU idle",
          "host blocked", "launch calls", "API calls"]
 SOLVERS = ("acgbicg-rr-2s", "acgbicg-rr-3s", "acgbicg-rr-graph-2s",
            "acgbicg-rr-graph-3s", "triton-eager-rr", "triton-nodes-rr",
-           "aboleth-eager-rr", "aboleth-nodes-rr")
+           "aboleth-eager-rr", "aboleth-nodes-rr",
+           "aboleth-inplace-eager-rr", "aboleth-inplace-nodes-rr")
 
 
 def main():
