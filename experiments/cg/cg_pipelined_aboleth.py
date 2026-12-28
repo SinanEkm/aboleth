@@ -35,8 +35,21 @@ RDMA). Each kernel is compiled and launched inside
 The halo send's transport parts and the reduction run on their own
 high-priority streams, forked from and joined back into the caller's
 stream, so that a kernel queued behind another launch is not left waiting
-for SMs until a long kernel on another stream ends (RESULTS.md section 17).
+for SMs until a long kernel on another stream ends (RESULTS.md section 18).
 ABOLETH_CG_STREAMS=0 launches everything on the caller's stream instead.
+
+The halo send can declare reuse (ABOLETH_CG_REUSE=4; default 1, off: it
+made no measurable difference across nodes, RESULTS.md section 19): each
+halo slot then has REUSE packed send buffers, used in turn by epoch, and
+the send waits with
+`aboleth.wait(s, iteration=epoch, reuse=REUSE)`, so Aboleth's completion
+planning may complete only every few epochs; close() drains the endpoints.
+Each halo slot then gets its own endpoint per peer (and the reductions a
+third): with one endpoint shared by the two halo slots' kernels (each
+polling on its own epochs) and the reductions, the RDMA solve hung, most
+likely because one kernel's poll consumed a completion another awaited.
+ABOLETH_CG_REUSE=1 keeps one buffer, one endpoint and the plain
+`aboleth.wait(s)`.
 
 Set ABOLETH_CG_TRANSPORT=rdma (or proxy) to connect every peer, same-node
 ones included, with that transport instead (`World.connect_all`); with
@@ -72,24 +85,41 @@ from cg_gin import CHANNEL_A, CHANNEL_B, SEND_BLOCK, tick_kernel  # noqa: E402
 from cg_pipelined_graph import PASSES, check_kernel  # noqa: E402
 
 VALUES = cg_pipelined.VALUES  # 2: gamma and delta
+# Packed send buffers per halo slot, used in turn by epoch (declared reuse).
+REUSE = int(os.environ.get("ABOLETH_CG_REUSE", "1"))
+# Endpoints per peer: the reductions', then one per halo slot (z/w, or
+# CG's slots 0 and 1) when the halo declares reuse.
+ENDPOINTS = 3 if REUSE > 1 else 1
+
+
+def endpoint_lanes(handles, size):
+    """The [size x ENDPOINTS] endpoint table as ENDPOINTS tables indexed by
+    peer: (the reductions', halo slot 0's, halo slot 1's)."""
+    view = handles.reshape(size, ENDPOINTS)
+    lanes = [view[:, i].contiguous() for i in range(ENDPOINTS)]
+    return lanes[0], tuple(lanes[1:]) if ENDPOINTS > 1 else (lanes[0],) * 2
 COLUMNS = 4  # halo table: peer, send start, count, byte offset in its arena
 
 
 @triton.jit
 def halo_send_kernel(endpoints, arena_table, arena, key, counters, w,
                      send_index, table, SLOT: tl.constexpr,
-                     SEND: tl.constexpr, FLAGS: tl.constexpr,
+                     SEND: tl.constexpr, STRIDE: tl.constexpr,
+                     REUSE: tl.constexpr, FLAGS: tl.constexpr,
                      RANK: tl.constexpr, BLOCK: tl.constexpr):
     """Program i sends neighbour table[i] its border values of w: pack them
-    into this slot's send area, put them into the neighbour's ghost slot,
-    signal the slot's epoch (counters[SLOT]) into its flag for this rank."""
+    into this slot's send area (buffer epoch % REUSE of REUSE, STRIDE
+    elements apart), put them into the neighbour's ghost slot, signal the
+    slot's epoch (counters[SLOT]) into its flag for this rank. With REUSE >
+    1 the send declares that its buffer is rewritten only REUSE epochs
+    later, and Aboleth plans how often to complete."""
     row = table + tl.program_id(0) * 4
     peer = tl.load(row)
     start = tl.load(row + 1)
     count = tl.load(row + 2)
     offset = tl.load(row + 3)
     epoch = tl.load(counters + SLOT)
-    out = arena + SEND + start
+    out = arena + SEND + (epoch % REUSE) * STRIDE + start
     for j in range(0, count, BLOCK):
         k = j + tl.arange(0, BLOCK)
         live = k < count
@@ -102,7 +132,17 @@ def halo_send_kernel(endpoints, arena_table, arena, key, counters, w,
     flags = aboleth.remote(arena_table, peer, tl.uint64)
     t = aboleth.put(ep, ghosts.at(offset), src, (count * 8).to(tl.int32))
     s = aboleth.signal(ep, flags.at(FLAGS + RANK), epoch, after=t)
-    aboleth.wait(s)
+    if REUSE > 1:
+        aboleth.wait(s, iteration=epoch, reuse=REUSE)
+    else:
+        aboleth.wait(s)
+
+
+@triton.jit
+def drain_kernel(endpoints, peers):
+    """Program i completes everything outstanding on the endpoint of
+    peers[i] (the halo sends' deferred completions)."""
+    aboleth.drain(aboleth.endpoint(endpoints, tl.load(peers + tl.program_id(0))))
 
 
 @triton.jit
@@ -263,7 +303,7 @@ class Exchange:
     Arena (float64 elements, every region sized to the max across ranks;
     the same layout as cg_pipelined.Exchange's window):
       [w: owned][ghost_0: ghosts][ghost_1: ghosts]   (total w_size)
-      [send_0: send_size][send_1: send_size]
+      [send_0: REUSE * send_size][send_1: REUSE * send_size]
       [channel A slots: 2 * size][channel B slots: 2 * size]
       [flags (uint64): halo_0, halo_1, A, B, size each]
     Flags keep counting across solves, with the epochs in halo_epoch and
@@ -279,8 +319,9 @@ class Exchange:
                              device=device)
         dist.all_reduce(sizes, op=dist.ReduceOp.MAX)
         w_size, send_size = (int(v) for v in sizes.tolist())
-        self.send_offsets = (w_size, w_size + send_size)
-        slots_a = w_size + 2 * send_size
+        self.send_stride = send_size
+        self.send_offsets = (w_size, w_size + REUSE * send_size)
+        slots_a = w_size + 2 * REUSE * send_size
         slots_b = slots_a + VALUES * size
         flags = slots_b + VALUES * size
         self.slots = {CHANNEL_A: slots_a, CHANNEL_B: slots_b}
@@ -305,14 +346,16 @@ class Exchange:
                 rank, size, device=local,
                 bootstrap=TorchDistributedBootstrap(dist.group.WORLD))
             self.world.connect_all(
-                transport=os.environ.get("ABOLETH_CG_TRANSPORT", "auto"))
+                transport=os.environ.get("ABOLETH_CG_TRANSPORT", "auto"),
+                endpoints_per_peer=ENDPOINTS)
             registration = self.world.register(self.arena)
             self.table = self.world.exchange_regions(
                 {"arena": self.world.region("arena", registration,
                                             self.arena)},
                 tag="cg-pipelined")
             self.key = self.table.local("arena").lkey
-            self.endpoints = self.table.endpoint_handles
+            self.endpoints, self.halo_endpoints = endpoint_lanes(
+                self.table.endpoint_handles, size)
             self.arena_table = self.table.regions("arena")
             transport_of = dict(self.world.transport_geography)
         self.partitions = {}  # transport -> peers
@@ -399,8 +442,14 @@ class Exchange:
             return None
         return rank // lsa, rank % lsa, lsa, nodes.bit_length() - 1
 
+    def drain(self):
+        """Complete the halo sends' deferred completions on every endpoint
+        (declared reuse leaves some outstanding after the last send)."""
+        drain(self)
+
     def close(self):
         if self.world is not None:
+            self.drain()
             self.table.close()
             self.world.close()
 
@@ -413,10 +462,11 @@ class Exchange:
         def part(peers, table0, table1):
             with self._compiled(peers):
                 halo_send_kernel[(len(peers),)](
-                    self.endpoints, self.arena_table, self.arena, self.key,
-                    counters, self.w, self.send_index,
+                    self.halo_endpoints[slot], self.arena_table, self.arena,
+                    self.key, counters, self.w, self.send_index,
                     table1 if slot else table0, SLOT=slot,
-                    SEND=self.send_offsets[slot], FLAGS=self.halo_flags[slot],
+                    SEND=self.send_offsets[slot], STRIDE=self.send_stride,
+                    REUSE=REUSE, FLAGS=self.halo_flags[slot],
                     RANK=self.rank, BLOCK=SEND_BLOCK, num_warps=4)
         self.halo_side.run([lambda p=p: part(*p)
                        for p in self.halo_parts])
@@ -475,6 +525,18 @@ class Exchange:
                 *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,
                 **common)
         return value
+
+
+def drain(ex):
+    """Drain every endpoint of exchange ex (each lane), one launch per
+    transport and lane, and wait for it."""
+    tables = {id(t): t for t in (ex.endpoints, *ex.halo_endpoints)}
+    for peers in ex.partitions.values():
+        index = torch.tensor(peers, dtype=torch.int32, device=ex.arena.device)
+        for table in tables.values():
+            with ex.world.compilation(peers=peers):
+                drain_kernel[(len(peers),)](table, index, num_warps=1)
+    torch.cuda.synchronize()
 
 
 class SideStreams:

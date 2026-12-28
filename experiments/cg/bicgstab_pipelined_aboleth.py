@@ -56,7 +56,8 @@ from bicgstab_pipelined import (CHANNEL_A, CHANNEL_B, HALO_W, HALO_Z,  # noqa: E
                                 LANES)
 from cg_gin import SEND_BLOCK  # noqa: E402
 import cg_pipelined_aboleth  # noqa: E402
-from cg_pipelined_aboleth import halo_send_kernel, halo_wait_kernel  # noqa: E402
+from cg_pipelined_aboleth import (  # noqa: E402
+    ENDPOINTS, REUSE, endpoint_lanes, halo_send_kernel, halo_wait_kernel)
 
 
 @triton.jit
@@ -221,7 +222,7 @@ class Exchange:
     Arena (float64 elements, every region sized to the max across ranks;
     the layout of bicgstab_pipelined.Exchange's window):
       [z: owned, ghosts][w: owned, ghosts]       (V each)
-      [send area of z][send area of w]           (S each)
+      [send areas of z][send areas of w]  (REUSE * S each)
       [channel A slots][channel B slots]         (2 * size slots of 8 each:
                                                   received, then staged)
       [flags (uint64): halo z, halo w, A, B — size each]
@@ -239,8 +240,11 @@ class Exchange:
         dist.all_reduce(sizes, op=dist.ReduceOp.MAX)
         vsize, send_size = (int(v) for v in sizes.tolist())
         self.region = (0, vsize)  # z, w
-        self.send_offsets = (2 * vsize, 2 * vsize + send_size)
-        slots_a = 2 * vsize + 2 * send_size
+        # REUSE packed send buffers per vector (declared reuse, as in
+        # cg_pipelined_aboleth).
+        self.send_stride = send_size
+        self.send_offsets = (2 * vsize, 2 * vsize + REUSE * send_size)
+        slots_a = 2 * vsize + 2 * REUSE * send_size
         slots_b = slots_a + LANES * 2 * size
         flags = slots_b + LANES * 2 * size
         self.slots = {CHANNEL_A: slots_a, CHANNEL_B: slots_b}
@@ -265,13 +269,15 @@ class Exchange:
                 rank, size, device=local,
                 bootstrap=TorchDistributedBootstrap(dist.group.WORLD))
             self.world.connect_all(
-                transport=os.environ.get("ABOLETH_CG_TRANSPORT", "auto"))
+                transport=os.environ.get("ABOLETH_CG_TRANSPORT", "auto"),
+                endpoints_per_peer=ENDPOINTS)
             registration = self.world.register(arena)
             self.table = self.world.exchange_regions(
                 {"arena": self.world.region("arena", registration, arena)},
                 tag="bicgstab-pipelined")
             self.key = self.table.local("arena").lkey
-            self.endpoints = self.table.endpoint_handles
+            self.endpoints, self.halo_endpoints = endpoint_lanes(
+                self.table.endpoint_handles, size)
             self.arena_table = self.table.regions("arena")
             transport_of = dict(self.world.transport_geography)
         self.partitions = {}  # transport -> peers
@@ -337,6 +343,7 @@ class Exchange:
 
     def close(self):
         if self.world is not None:
+            cg_pipelined_aboleth.drain(self)
             self.table.close()
             self.world.close()
 
@@ -349,11 +356,12 @@ class Exchange:
         def part(peers, *tables):
             with self._compiled(peers):
                 halo_send_kernel[(len(peers),)](
-                    self.endpoints, self.arena_table, self.arena, self.key,
-                    self.counters, self.vectors[which], self.send_index,
+                    self.halo_endpoints[which], self.arena_table, self.arena,
+                    self.key, self.counters, self.vectors[which],
+                    self.send_index,
                     tables[which], SLOT=(HALO_Z, HALO_W)[which],
-                    SEND=self.send_offsets[which],
-                    FLAGS=self.halo_flags[which], RANK=self.rank,
+                    SEND=self.send_offsets[which], STRIDE=self.send_stride,
+                    REUSE=REUSE, FLAGS=self.halo_flags[which], RANK=self.rank,
                     BLOCK=SEND_BLOCK, num_warps=4)
         self.halo_side.run([lambda p=p: part(*p) for p in self.halo_parts])
 
