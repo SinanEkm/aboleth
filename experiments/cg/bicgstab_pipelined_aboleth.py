@@ -326,8 +326,11 @@ class Exchange:
         if self.hier is None and size & (size - 1) == 0:
             self.rounds = size.bit_length() - 1
         self.counters = torch.zeros(5, dtype=torch.int64, device=device)
-        self.side = cg_pipelined_aboleth.SideStreams(
+        # Separate streams for the halo and the reduction, so neither
+        # queues behind the other.
+        self.halo_side = cg_pipelined_aboleth.SideStreams(
             device, max(1, len(self.halo_parts)))
+        self.reduce_side = cg_pipelined_aboleth.SideStreams(device, 1)
 
     # The same node layout test as the CG exchange (it reads rank, size).
     _hierarchical_layout = cg_pipelined_aboleth.Exchange._hierarchical_layout
@@ -352,7 +355,7 @@ class Exchange:
                     SEND=self.send_offsets[which],
                     FLAGS=self.halo_flags[which], RANK=self.rank,
                     BLOCK=SEND_BLOCK, num_warps=4)
-        self.side.run([lambda p=p: part(*p) for p in self.halo_parts])
+        self.halo_side.run([lambda p=p: part(*p) for p in self.halo_parts])
 
     def halo_wait(self, which: int):
         """Wait until every neighbour's border of z (0) or w (1) is in."""
@@ -368,7 +371,7 @@ class Exchange:
         (as aCG, which skips its allreduce)."""
         if self.size == 1:
             return value
-        self.side.run([lambda: self._allreduce(value, channel, values)])
+        self.reduce_side.run([lambda: self._allreduce(value, channel, values)])
         return value
 
     def _allreduce(self, value, channel: int, values: int):

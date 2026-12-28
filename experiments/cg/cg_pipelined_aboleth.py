@@ -368,7 +368,10 @@ class Exchange:
         if self.hier is None and size & (size - 1) == 0:
             self.rounds = size.bit_length() - 1
         self.counters = torch.zeros(3, dtype=torch.int64, device=device)
-        self.side = SideStreams(device, max(1, len(self.halo_parts)))
+        # Separate streams for the halo and the reduction, so neither
+        # queues behind the other.
+        self.halo_side = SideStreams(device, max(1, len(self.halo_parts)))
+        self.reduce_side = SideStreams(device, 1)
         self.channel = CHANNEL_A
         self.hslot = 0
         self.halo_epoch = [0, 0]
@@ -415,7 +418,7 @@ class Exchange:
                     table1 if slot else table0, SLOT=slot,
                     SEND=self.send_offsets[slot], FLAGS=self.halo_flags[slot],
                     RANK=self.rank, BLOCK=SEND_BLOCK, num_warps=4)
-        self.side.run([lambda p=p: part(*p)
+        self.halo_side.run([lambda p=p: part(*p)
                        for p in self.halo_parts])
 
     def halo_wait(self, slot: int, counters):
@@ -432,7 +435,7 @@ class Exchange:
         if self.size == 1:
             self.channel = CHANNEL_B if self.channel == CHANNEL_A else CHANNEL_A
             return value
-        self.side.run([lambda: self._allreduce2(value)])
+        self.reduce_side.run([lambda: self._allreduce2(value)])
         return value
 
     def _allreduce2(self, value):
