@@ -77,6 +77,7 @@ TOL=${TOL:-1e-9}
 MAXITER=${MAXITER:-10000}
 PROFILE_ITERATIONS=${PROFILE_ITERATIONS:-500}
 STEPS=" ${STEPS:-time converge} "
+STEPS=${STEPS//:/ }  # or colon-separated
 VARIANTS=${VARIANT:-rr}
 for VARIANT in $VARIANTS; do
   [[ $VARIANT == rr || $VARIANT == plain ]] || { echo "VARIANT must be rr and/or plain" >&2; exit 1; }
