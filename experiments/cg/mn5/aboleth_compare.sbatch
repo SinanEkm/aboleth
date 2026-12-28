@@ -41,6 +41,14 @@ GPUS=${GPUS:?set GPUS}
 ITERATIONS=${ITERATIONS:-10000}
 RUNS=" ${RUNS:-acg-2s acgpcg-3s triton-nccl triton-aboleth} "
 RUNS=${RUNS//:/ }  # or colon-separated
+# STEPS (default "time"): "profile" traces the Triton runs in RUNS (CUDA
+# graphs node by node, PROFILE_ITERATIONS iterations) into <out>/profile/
+# as nccl-nodes, aboleth-nodes and aboleth-inplace-nodes, reusing the time
+# step's spmv-configs.json (run "time" first, or in an earlier job with the
+# same OUT_TAG). Analyse with profiling/pipelined_profile.py <out>/profile.
+STEPS=" ${STEPS:-time} "
+STEPS=${STEPS//:/ }
+PROFILE_ITERATIONS=${PROFILE_ITERATIONS:-500}
 ARTIFACT=${ARTIFACT:-/gpfs/scratch/etur02/koc037305/sc26-artifact-v4}
 echo "job $SLURM_JOB_ID: $GPUS GPU(s) on $SLURM_JOB_NODELIST; runs$RUNS"
 
@@ -83,10 +91,31 @@ triton() {  # triton <script> [cg_dist args...]
     --b "$MATRICES/$m/b.mtx" --tol 0 --maxiter "$ITERATIONS" "$@"
 }
 
+traced() {  # traced <name> <script>: one Triton run under Nsight Systems
+  local name=$1 script=$2
+  srun --ntasks="$GPUS" mn5/rank.sh nsys profile --trace=cuda,nvtx,osrt \
+    --cuda-graph-trace=node --sample=none --cpuctxsw=none --force-overwrite=true \
+    -o "$out/profile/$name.%q{SLURM_PROCID}" python "$script" \
+    "$MATRICES/$m/parts/$m-parts$GPUS" --b "$MATRICES/$m/b.mtx" --tol 0 \
+    --maxiter "$PROFILE_ITERATIONS" --nvtx --spmv-configs "$out/spmv-configs.json" \
+    > "$out/profile/$name.log" 2>&1
+  echo "$name profile exit $?: $(grep -h 'ranks=' "$out/profile/$name.log")"
+}
+
 for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   out=$RESULTS/$m/np$GPUS/aboleth${OUT_TAG:-}
   mkdir -p "$out"
   echo "=== $m, $GPUS GPU(s) ($(date +%T))"
+  if [[ $STEPS == *" profile "* ]] && ((GPUS > 1)); then
+    mkdir -p "$out/profile"
+    [[ $RUNS == *" triton-nccl "* ]] && traced nccl-nodes cg_pipelined_graph.py
+    [[ $RUNS == *" triton-aboleth "* ]] && traced aboleth-nodes cg_pipelined_aboleth.py
+    [[ $RUNS == *" triton-aboleth-inplace "* ]] &&
+      (export ABOLETH_CG_STREAMS=0; traced aboleth-inplace-nodes cg_pipelined_aboleth.py)
+    ls "$out"/profile/*.nsys-rep | xargs -P 16 -I{} sh -c \
+      'nsys export -t sqlite -f true -o "${1%.nsys-rep}.sqlite" "$1" > /dev/null 2>&1' _ {}
+  fi
+  [[ $STEPS == *" time "* ]] || continue
   if [[ $RUNS == *" acg-2s "* ]]; then
     acg > "$out/acg-2s-x.raw" 2> "$out/acg-2s.log"
     echo "acg-2s exit $?: $(grep -h 'total solver time' "$out/acg-2s.log")"

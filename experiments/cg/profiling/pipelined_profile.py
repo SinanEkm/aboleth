@@ -4,7 +4,9 @@ mn5/pipelined_compare.sbatch takes (SQLite exports, one per rank).
     python profiling/pipelined_profile.py <np dir>/profile-pipelined
     python profiling/pipelined_profile.py <dir> --timeline acg-2s 0
 
-For each solver (acg-2s, acgpcg-2s, acgpcg-3s, triton-nodes) it splits the
+For each solver (acg-2s, acgpcg-2s, acgpcg-3s, triton-nodes; and from
+mn5/aboleth_compare.sbatch nccl-nodes, aboleth-nodes, aboleth-inplace-nodes)
+it splits the
 trace into iterations at the end of the fused update kernel, keeps the
 middle iterations of the timed solve, and reports per iteration, as the
 mean over ranks (largest rank in brackets):
@@ -51,7 +53,8 @@ SPMV = re.compile(CATEGORIES[0][1])
 SYNC = ("cudaStreamSynchronize", "cudaEventSynchronize",
         "cudaDeviceSynchronize")
 SOLVERS = ("acg-2s", "acgpcg-2s", "acgpcg-3s", "triton-nodes",
-           "triton-graphs")
+           "triton-graphs", "nccl-nodes", "aboleth-nodes",
+           "aboleth-inplace-nodes")
 SKIP = 50  # iterations dropped at each end of the timed solve
 
 
