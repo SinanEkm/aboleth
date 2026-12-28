@@ -417,7 +417,9 @@ need repeated sends inside one kernel (loops, declared reuse, several sends
 to one peer), and our solvers launch a kernel per exchange with one
 put + signal per peer, then a plain `aboleth.wait(s)`.
 
-1. **Declared reuse** (`completion-planning`, `materialize-completion`):
+1. **Declared reuse** — *tried 2026-12-28 (`RESULTS.md` section 19): works,
+   shortens the halo send, no measurable iteration gain across nodes; kept
+   opt-in as `ABOLETH_CG_REUSE`.* (`completion-planning`, `materialize-completion`):
    `aboleth.wait(s, iteration=epoch, reuse=SLOTS)` with the device-loaded
    epoch the graphs already keep (allowed, `docs/COMPILER_SEMANTICS.md`),
    so the halo send waits for its CQE only every few iterations; needs the

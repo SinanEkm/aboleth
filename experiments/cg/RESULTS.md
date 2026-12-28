@@ -142,6 +142,13 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
   faster than NCCL GIN at 16 and 32 GPUs, BiCGStab ties or beats it on
   Bump and Queen and is 5–6% slower on Serena; same bits throughout. Only
   2 of Aboleth's 20 optimization switches change our kernels.
+- **Declared reuse on the Aboleth halo send** (section 19, 2026-12-28):
+  several send buffers per halo slot and `aboleth.wait(s, iteration=,
+  reuse=4)`, so the send waits for completion only every fourth time.
+  It shortens the halo send kernel (median 98 → 58 µs locally over RDMA)
+  but changes the iteration time by 2.3% or less at 11 of 12
+  cross-node points, as the halo already overlaps the SpMV; off by
+  default (`ABOLETH_CG_REUSE`).
 - **The cardiac matrix heart12 on 32 GPUs** (section 16, 2026-12-26;
   139.6M rows, 2.1G nonzeros, 30–100× the SuiteSparse matrices): Triton's
   graph BiCGStab takes 1966 µs per iteration with NCCL GIN and 2075 with
@@ -2956,6 +2963,60 @@ per exchange with one put and one signal per peer and wait for each with
 a plain `aboleth.wait(s)`. The optimizations to try next are listed in
 `HANDOFF.md`, "Next: Aboleth optimizations to try" (declared reuse first).
 
+## 19. Declared reuse on the Aboleth halo send (2026-12-28)
+
+**What reuse does.** After an RDMA write the sender must not overwrite
+its send buffer until the network card reports the write complete. So far
+the halo send waited for that completion in every launch
+(`aboleth.wait(s)`), keeping the kernel running until the write had
+crossed the network. Declared reuse gives each halo slot several send
+buffers, used in turn (`epoch % R`), and tells Aboleth so:
+`aboleth.wait(s, iteration=epoch, reuse=R)`. A buffer is then only
+rewritten R sends later, and Aboleth's completion planning (the
+`completion-planning` pass) waits for completion only every R-th send
+(R = 4: when `epoch % 4 == 3`, checked in the scheduled IR); the other
+sends return as soon as the write is posted. `close()` drains what is
+still outstanding. It changes no values: only when the sender waits.
+
+`ABOLETH_CG_REUSE=R` turns it on (`cg_pipelined_aboleth.py`, also used by
+the BiCGStab version; default 1, off). With it, each halo slot gets its
+own endpoint per peer and the reductions a third
+(`connect_all(endpoints_per_peer=3)`): with one endpoint shared by these
+kernels the RDMA solve hung, most likely because one kernel's poll took a
+completion another was waiting for (not confirmed). Tests pass over P2P
+and RDMA with R = 4 and R = 1.
+
+**Locally** (4 A100s, Serena, graph BiCGStab, every peer over RDMA,
+traced): the halo send kernel's median fell from 98 to 58 µs (90th
+percentile 114 → 106: every fourth send still waits); the iteration time
+did not change, as the SpMV hides the halo on 4 GPUs.
+
+**Across nodes** (MareNostrum 5; NCCL GIN and Aboleth with side streams,
+with R = 4 and with R = 1, on the same nodes in each job; graph
+versions; jobs `50753140` BiCGStab 32 GPUs, `50753599` CG 32, `50753866`
+BiCGStab 16, `50754241` CG 16; run from a copy of the code in
+`/gpfs/projects/etur02/sekmekcibasi/cg-reuse`, where R = 4 was then the
+default), µs per iteration, NCCL GIN / Aboleth R = 4 / Aboleth R = 1:
+
+| | Serena | Bump | Queen |
+|---|---|---|---|
+| CG, 16 GPUs | 90.9 / 90.7 / 88.7 | 117.0 / 111.6 / 112.5 | 227.8 / 223.8 / 225.7 |
+| CG, 32 GPUs | 94.3 / 98.1 / 99.1 | 117.6 / 107.9 / 124.8 | 140.4 / 136.9 / 140.1 |
+| BiCGStab, 16 GPUs | 178.5 / 189.1 / 188.1 | 234.9 / 237.4 / 237.3 | 467.1 / 464.7 / 459.9 |
+| BiCGStab, 32 GPUs | 173.5 / 173.6 / 175.4 | 220.9 / 217.5 / 214.0 | 269.7 / 268.6 / 265.6 |
+
+- **No measurable gain:** R = 4 and R = 1 are within 2.3% at 11 of 12
+  points (CG, Bump, 32 GPUs: 13% faster with reuse, one run). Every run
+  gives NCCL GIN's bits.
+- **Why, most likely (not profiled on MN5):** since section 18 the halo
+  send runs on its own stream alongside the SpMV, so a shorter send helps
+  only if something waits for it, and little does. What still limits
+  Aboleth across nodes is the cross-node reduction, which reuse does not
+  touch.
+- **Eager BiCGStab** is 4–11% slower with reuse on 32 GPUs, 0–3% on 16.
+- So reuse stays off by default; the next candidate is the reduction (one
+  kernel for both transports, `HANDOFF.md`).
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -2976,6 +3037,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
 | Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/`; 2-/3-stream comparison (2026-12-09): `results/<m>/np{1,4,16,32}/{acg-2s,acgpcg-2s,acgpcg-3s}.log`, `acg-2s-x.mtx`, `triton-pipelined-graph-c/`, jobs `49914248`, `49914726`, `49915362`, `49916494`; profiles in `results/<m>/np{4,16,32}/profile-pipelined/` and copied to `~/matrices/<m>/profile-pipelined/np{4,16,32}/` (np32 without the SQLite exports) |
 | aCG's CUDA-graph BiCGStab (section 15) | MareNostrum 5 home `/home/koc/koc037305`: binary and source in `acg-graph-new/`, outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr[-graph]-{2s,3s}.log`; `check-*.log` at 16 GPUs for Serena), job logs in `cg-logs/` (`50224208`, `50224453`, `50224656`, `50224876`, `50225118`; profiles `50408775`, `50409680`, `50410076`, with `summary.txt` in `cg-results/<m>/np{4,16,32}/bicgstab/profile/`, traces deleted on MN5, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{4,16,32}/profile/`). The Triton numbers and the profiles are the 2026-12-10 jobs' in scratch `results/<m>/np{1,4,16,32}/bicgstab/` (`49953210`, `49953540`, `49953925`, `49954261`; profiles `49954660`, `49955398`, `49960205`; traces deleted on MN5, `summary.txt` kept; logs, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`); the new aCG logs also copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{1,4,16,32}/` |
+| Aboleth declared reuse (section 19) | MareNostrum 5 project folder: `cg-results/<m>/np{16,32}/bicgstab-reuse/` and `aboleth-reuse/` (code copy `cg-reuse/`; jobs `50753140`, `50753599`, `50753866`, `50754241`, logs in `cg-logs/`); logs copied to `~/matrices/<m>/aboleth/{bicgstab,aboleth}-reuse/np{16,32}/` and `~/matrices/aboleth-logs/` |
 | Aboleth side streams (section 18) | MareNostrum 5 project folder: `cg-results/<m>/np{16,32}/bicgstab-streams2/` and `aboleth-streams2/` (corrected fix; `profile/` with `summary.txt` at 32 GPUs), `*-streams/` (first fix, superseded), `bicgstab/profile/summary-aboleth.txt` (NCCL GIN against Aboleth, jobs `50735361`, `50736618`); job logs in `cg-logs/`; logs, summaries and rank-0 traces copied to `~/matrices/<m>/aboleth/{bicgstab,aboleth}-streams{,2}/np{16,32}/` and `~/matrices/<m>/aboleth/bicgstab/np{16,32}/profile/` |
 | Aboleth Tier 2 (section 17) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: Aboleth build in `aboleth/` (logs in `aboleth/logs/`), CG outputs in `cg-results/<m>/np{1,4,16,32}/aboleth/`, BiCGStab outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`triton-bicgstab[-aboleth]-rr[-graph]/` and `.log`, `spmv-configs-rr.json`), job logs in `cg-logs/` (check `50585633`; CG `50587698`, `50585716`, `50586015`, `50587037`; BiCGStab `50643401`, `50642280`, `50642659`, `50642929`); logs and results (no x) copied to `~/matrices/<m>/aboleth/{cg,bicgstab}/np{1,4,16,32}/`, job logs to `~/matrices/aboleth-logs/` |
 | heart12 (section 16) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: pieces in `matrices/heart12/heart12-parts{32,64,128,256}/` (logs beside them), outputs in `cg-results/heart12/np32/bicgstab/`, job logs in `cg-logs/` (partition `50643931`, 32 GPUs `50645238`); logs, results and `meta.json` copied to `~/matrices/heart12/` |
