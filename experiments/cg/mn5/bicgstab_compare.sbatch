@@ -58,7 +58,9 @@
 # Nsight Systems traces of PROFILE_ITERATIONS (500) iterations, one report
 # per rank (not on 1 GPU), of the solvers in PROFILE_SOLVERS (default
 # "acg acg-graph triton": eager aCG, graph aCG, both Triton versions; add
-# "aboleth" for the Aboleth versions). The artifact's acg-cuda writes no x, so its runs
+# "aboleth" for the Aboleth versions). SKIP_ACG=1 leaves out the aCG timing
+# runs, INPLACE=1 adds the Aboleth versions with ABOLETH_CG_STREAMS=0, and
+# OUT_TAG=-x writes to $RESULTS/<matrix>/np<GPUS>/bicgstab-x. The artifact's acg-cuda writes no x, so its runs
 # are compared by their residuals. Outputs go to $RESULTS (env.sh; default
 # $WORK/results). Submit from $CODE (default $WORK/code):
 #
@@ -153,8 +155,13 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
             triton-bicgstab$SUFFIX-graph:bicgstab_pipelined_graph.py
             triton-bicgstab-aboleth$SUFFIX:bicgstab_pipelined_aboleth.py
             triton-bicgstab-aboleth$SUFFIX-graph:bicgstab_pipelined_aboleth_graph.py)
+  # INPLACE=1: also the Aboleth versions with their launches on the
+  # caller's stream (ABOLETH_CG_STREAMS=0), as before the side streams.
+  [[ ${INPLACE:-0} == 1 ]] && PROGRAMS+=(
+    triton-bicgstab-aboleth-inplace$SUFFIX:bicgstab_pipelined_aboleth.py
+    triton-bicgstab-aboleth-inplace$SUFFIX-graph:bicgstab_pipelined_aboleth_graph.py)
   ACG_NAME=acgbicg$SUFFIX
-  out=$RESULTS/$m/np$GPUS/bicgstab
+  out=$RESULTS/$m/np$GPUS/bicgstab${OUT_TAG:-}
   prof=$out/profile
   mkdir -p "$prof"
   echo "=== $m, $GPUS GPU(s), $ACG_SOLVER ($(date +%T))"
@@ -174,6 +181,7 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
 
   if [[ $STEPS == *" time "* ]]; then
     for s in 2s 3s; do
+      [[ ${SKIP_ACG:-0} == 1 ]] && break
       comm=COMM_${s^^}
       acg "${!comm}" "$ITERATIONS" 0 > /dev/null 2> "$out/$ACG_NAME-$s.log"
       echo "$ACG_NAME-$s exit $?: $(grep -h 'total solver time' "$out/$ACG_NAME-$s.log")"
@@ -185,14 +193,17 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
     rm -f "$out/spmv-configs$SUFFIX.json"
     for entry in "${PROGRAMS[@]}"; do
       name=${entry%%:*}
-      triton "${entry#*:}" "$ITERATIONS" 0 -- \
-        --spmv-configs "$out/spmv-configs$SUFFIX.json" --out "$out/$name" \
-        > "$out/$name.log" 2>&1
+      (if [[ $name == *-inplace* ]]; then export ABOLETH_CG_STREAMS=0; fi
+       triton "${entry#*:}" "$ITERATIONS" 0 -- \
+         --spmv-configs "$out/spmv-configs$SUFFIX.json" --out "$out/$name" \
+         > "$out/$name.log" 2>&1)
       echo "$name exit $?: $(grep -h 'ranks=' "$out/$name.log")"
     done
     grep -h "aboleth peers" "$out/triton-bicgstab-aboleth$SUFFIX.log" | head -1 | cut -c1-200
-    for kind in "" -graph; do
-      a=$out/triton-bicgstab$SUFFIX$kind b=$out/triton-bicgstab-aboleth$SUFFIX$kind
+    for pair in "" -graph -inplace -inplace-graph; do
+      kind=${pair#-inplace}
+      a=$out/triton-bicgstab$SUFFIX$kind
+      b=$out/triton-bicgstab-aboleth${pair%"$kind"}$SUFFIX$kind
       [[ -s $a/x.npy && -s $b/x.npy ]] || continue
       python - "$a" "$b" <<'PY'
 import sys

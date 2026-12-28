@@ -26,8 +26,10 @@ CUDA-graph version.
 
 As in cg_pipelined_aboleth.py, each kernel is compiled for one transport, so
 communication that spans P2P and RDMA is one launch per transport, inside
-`world.compilation(peers=...)`. ABOLETH_CG_TRANSPORT=rdma (or proxy)
-connects every peer with that transport instead.
+`world.compilation(peers=...)`, and those launches run on their own
+high-priority streams (cg_pipelined_aboleth.SideStreams; ABOLETH_CG_STREAMS=0
+launches them in place). ABOLETH_CG_TRANSPORT=rdma (or proxy) connects every
+peer with that transport instead.
 """
 
 from __future__ import annotations
@@ -300,8 +302,11 @@ class Exchange:
             rows.setdefault(transport_of[qi], []).append(
                 (qi, start, count, base))
         self.neighbours = len(h.neighbours)
-        self.halo_parts = []  # (peers, table of z, table of w)
-        for transport, entries in sorted(rows.items()):
+        # (peers, table of z, table of w), cross-node (non-P2P) parts first:
+        # they take longest, so they start first.
+        self.halo_parts = []
+        for transport, entries in sorted(rows.items(),
+                                         key=lambda item: item[0] == "p2p"):
             self.halo_parts.append(([e[0] for e in entries], *(
                 torch.tensor([(e[0], e[1], e[2], 8 * (region + e[3]))
                               for e in entries], dtype=torch.int64,
@@ -321,6 +326,8 @@ class Exchange:
         if self.hier is None and size & (size - 1) == 0:
             self.rounds = size.bit_length() - 1
         self.counters = torch.zeros(5, dtype=torch.int64, device=device)
+        self.side = cg_pipelined_aboleth.SideStreams(
+            device, max(1, len(self.halo_parts)))
 
     # The same node layout test as the CG exchange (it reads rank, size).
     _hierarchical_layout = cg_pipelined_aboleth.Exchange._hierarchical_layout
@@ -336,7 +343,7 @@ class Exchange:
     def halo_send(self, which: int):
         """Send the border of z (which = 0) or w (1) into the neighbours'
         ghosts, with the epoch in counters."""
-        for peers, *tables in self.halo_parts:
+        def part(peers, *tables):
             with self._compiled(peers):
                 halo_send_kernel[(len(peers),)](
                     self.endpoints, self.arena_table, self.arena, self.key,
@@ -345,6 +352,7 @@ class Exchange:
                     SEND=self.send_offsets[which],
                     FLAGS=self.halo_flags[which], RANK=self.rank,
                     BLOCK=SEND_BLOCK, num_warps=4)
+        self.side.run([lambda p=p: part(*p) for p in self.halo_parts])
 
     def halo_wait(self, which: int):
         """Wait until every neighbour's border of z (0) or w (1) is in."""
@@ -360,6 +368,10 @@ class Exchange:
         (as aCG, which skips its allreduce)."""
         if self.size == 1:
             return value
+        self.side.run([lambda: self._allreduce(value, channel, values)])
+        return value
+
+    def _allreduce(self, value, channel: int, values: int):
         common = dict(SIZE=self.size, CHANNEL=channel,
                       SLOTS=self.slots[channel], FLAGS=self.flags[channel],
                       VALUES=values, num_warps=1)

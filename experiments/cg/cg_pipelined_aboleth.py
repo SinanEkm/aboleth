@@ -32,6 +32,12 @@ is three kernels (gather and broadcast over P2P, the leaders' butterfly over
 RDMA). Each kernel is compiled and launched inside
 `world.compilation(peers=...)` for its peers.
 
+The halo send's transport parts and the reduction run on their own
+high-priority streams, forked from and joined back into the caller's
+stream, so that a kernel queued behind another launch is not left waiting
+for SMs until a long kernel on another stream ends (RESULTS.md section 17).
+ABOLETH_CG_STREAMS=0 launches everything on the caller's stream instead.
+
 Set ABOLETH_CG_TRANSPORT=rdma (or proxy) to connect every peer, same-node
 ones included, with that transport instead (`World.connect_all`); with
 ABOLETH_RDMA_SUBMIT=staged where the GPU may not ring NIC doorbells.
@@ -338,8 +344,11 @@ class Exchange:
             rows.setdefault(transport_of[qi], []).append(
                 (qi, start, count, 8 * base, 8 * (base + peer_ghosts)))
         self.neighbours = len(h.neighbours)
-        self.halo_parts = []  # (peers, table slot 0, table slot 1)
-        for transport, entries in sorted(rows.items()):
+        # (peers, table slot 0, table slot 1), cross-node (non-P2P) parts
+        # first: they take longest, so they start first.
+        self.halo_parts = []
+        for transport, entries in sorted(rows.items(),
+                                         key=lambda item: item[0] == "p2p"):
             peers = [e[0] for e in entries]
             self.halo_parts.append((peers, *(
                 torch.tensor([(e[0], e[1], e[2], e[3 + s]) for e in entries],
@@ -359,6 +368,7 @@ class Exchange:
         if self.hier is None and size & (size - 1) == 0:
             self.rounds = size.bit_length() - 1
         self.counters = torch.zeros(3, dtype=torch.int64, device=device)
+        self.side = SideStreams(device, max(1, len(self.halo_parts)))
         self.channel = CHANNEL_A
         self.hslot = 0
         self.halo_epoch = [0, 0]
@@ -397,7 +407,7 @@ class Exchange:
     def halo_send(self, slot: int, counters):
         """Send w's border into ghost slot `slot` of every neighbour, with
         the epoch in counters[slot]."""
-        for peers, table0, table1 in self.halo_parts:
+        def part(peers, table0, table1):
             with self._compiled(peers):
                 halo_send_kernel[(len(peers),)](
                     self.endpoints, self.arena_table, self.arena, self.key,
@@ -405,6 +415,8 @@ class Exchange:
                     table1 if slot else table0, SLOT=slot,
                     SEND=self.send_offsets[slot], FLAGS=self.halo_flags[slot],
                     RANK=self.rank, BLOCK=SEND_BLOCK, num_warps=4)
+        self.side.run([lambda p=p: part(*p)
+                       for p in self.halo_parts])
 
     def halo_wait(self, slot: int, counters):
         """Wait until every neighbour's border is in ghost slot `slot`."""
@@ -417,6 +429,13 @@ class Exchange:
     def allreduce2(self, value):
         """value[0:2] = the sums over ranks; channels alternate per call.
         Nothing to do on one rank."""
+        if self.size == 1:
+            self.channel = CHANNEL_B if self.channel == CHANNEL_A else CHANNEL_A
+            return value
+        self.side.run([lambda: self._allreduce2(value)])
+        return value
+
+    def _allreduce2(self, value):
         channel = self.channel
         self.channel = CHANNEL_B if channel == CHANNEL_A else CHANNEL_A
         if self.size == 1:
@@ -453,6 +472,34 @@ class Exchange:
                 *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,
                 **common)
         return value
+
+
+class SideStreams:
+    """Run groups of launches each on its own highest-priority stream,
+    forked from the current stream and joined back into it, so the caller
+    sees the same order as launching them in place. With
+    ABOLETH_CG_STREAMS=0 the groups run in place, one after another."""
+
+    def __init__(self, device, count: int):
+        self.enabled = os.environ.get("ABOLETH_CG_STREAMS", "1") != "0"
+        _, highest = torch.cuda.Stream.priority_range()
+        self.streams = [torch.cuda.Stream(device, priority=highest)
+                        for _ in range(count if self.enabled else 0)]
+
+    def run(self, groups):
+        if not self.enabled:
+            for group in groups:
+                group()
+            return
+        current = torch.cuda.current_stream()
+        start = current.record_event()
+        used = self.streams[:len(groups)]
+        for group, stream in zip(groups, used):
+            stream.wait_event(start)
+            with torch.cuda.stream(stream):
+                group()
+        for stream in used:
+            current.wait_stream(stream)
 
 
 _exchanges: dict[int, tuple[object, Exchange]] = {}

@@ -17,6 +17,9 @@
 #                   RESULTS.md section 12, kept for reference)
 #   triton-nccl     cg_pipelined_graph.py (NCCL GIN, CUDA graphs)
 #   triton-aboleth  cg_pipelined_aboleth.py (Aboleth, CUDA graphs)
+#   triton-aboleth-inplace  the same with ABOLETH_CG_STREAMS=0 (its launches
+#                   on the caller's stream, as before the side streams)
+# OUT_TAG=-x writes to $RESULTS/<matrix>/np<GPUS>/aboleth-x.
 #
 # ITERATIONS (10,000) iterations each, as RESULTS.md section 12. The two
 # Triton solvers run the same kernels in the same order and sum in the same
@@ -37,6 +40,7 @@ cd "$CODE"
 GPUS=${GPUS:?set GPUS}
 ITERATIONS=${ITERATIONS:-10000}
 RUNS=" ${RUNS:-acg-2s acgpcg-3s triton-nccl triton-aboleth} "
+RUNS=${RUNS//:/ }  # or colon-separated
 ARTIFACT=${ARTIFACT:-/gpfs/scratch/etur02/koc037305/sc26-artifact-v4}
 echo "job $SLURM_JOB_ID: $GPUS GPU(s) on $SLURM_JOB_NODELIST; runs$RUNS"
 
@@ -80,7 +84,7 @@ triton() {  # triton <script> [cg_dist args...]
 }
 
 for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
-  out=$RESULTS/$m/np$GPUS/aboleth
+  out=$RESULTS/$m/np$GPUS/aboleth${OUT_TAG:-}
   mkdir -p "$out"
   echo "=== $m, $GPUS GPU(s) ($(date +%T))"
   if [[ $RUNS == *" acg-2s "* ]]; then
@@ -96,25 +100,28 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   acg_x=()
   rm -f "$out/spmv-configs.json"
   [[ -s $out/acg-2s-x.mtx ]] && acg_x=(--acg-x "$out/acg-2s-x.mtx")
-  for run in triton-nccl triton-aboleth; do
+  for run in triton-nccl triton-aboleth triton-aboleth-inplace; do
     [[ $RUNS == *" $run "* ]] || continue
     script=cg_pipelined_graph.py
-    [[ $run == triton-aboleth ]] && script=cg_pipelined_aboleth.py
-    triton "$script" "${acg_x[@]}" --spmv-configs "$out/spmv-configs.json" \
-      --out "$out/$run" > "$out/$run.log" 2>&1
+    [[ $run == triton-aboleth* ]] && script=cg_pipelined_aboleth.py
+    (if [[ $run == *-inplace ]]; then export ABOLETH_CG_STREAMS=0; fi
+     triton "$script" "${acg_x[@]}" --spmv-configs "$out/spmv-configs.json" \
+       --out "$out/$run" > "$out/$run.log" 2>&1)
     echo "$run exit $?: $(grep -h 'ranks=' "$out/$run.log")"
     grep -h "aboleth peers\|staged\|doorbell" "$out/$run.log" | head -3
   done
-  if [[ -s $out/triton-nccl/x.npy && -s $out/triton-aboleth/x.npy ]]; then
-    python - "$out/triton-nccl" "$out/triton-aboleth" <<'EOF'
+  for b in triton-aboleth triton-aboleth-inplace; do
+    [[ -s $out/triton-nccl/x.npy && -s $out/$b/x.npy ]] || continue
+    python - "$out/triton-nccl" "$out/$b" <<'EOF'
 import sys
 import numpy as np
 a, b = sys.argv[1:3]
 same = all(np.array_equal(np.load(f"{a}/{n}"), np.load(f"{b}/{n}"))
            for n in ("x.npy", "history.npy"))
-print(f"triton-nccl and triton-aboleth: {'same bits' if same else 'DIFFERENT'}")
+print(f"triton-nccl and {b.rsplit('/', 1)[1]}: "
+      f"{'same bits' if same else 'DIFFERENT'}")
 EOF
-    rm -f "$out"/triton-*/x.npy  # large; the comparison is done
-  fi
+  done
+  rm -f "$out"/triton-*/x.npy  # large; the comparison is done
 done
 echo "=== done ($(date +%T))"
