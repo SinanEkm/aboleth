@@ -57,7 +57,8 @@
 # <name>-nocap-tol); "profile" takes
 # Nsight Systems traces of PROFILE_ITERATIONS (500) iterations, one report
 # per rank (not on 1 GPU), of the solvers in PROFILE_SOLVERS (default
-# "acg acg-graph triton": eager aCG, graph aCG, both Triton versions). The artifact's acg-cuda writes no x, so its runs
+# "acg acg-graph triton": eager aCG, graph aCG, both Triton versions; add
+# "aboleth" for the Aboleth versions). The artifact's acg-cuda writes no x, so its runs
 # are compared by their residuals. Outputs go to $RESULTS (env.sh; default
 # $WORK/results). Submit from $CODE (default $WORK/code):
 #
@@ -241,18 +242,25 @@ PY
       -o "$prof/$ACG_NAME-graph-$s.%q{OMPI_COMM_WORLD_RANK}" > /dev/null 2> "$prof/$ACG_NAME-graph-$s.log"
     echo "$ACG_NAME-graph-$s profile exit $?"
   done
-  if [[ $PROFILE_SOLVERS == *" triton "* ]]; then
-  triton bicgstab_pipelined.py "$PROFILE_ITERATIONS" 0 nsys profile \
-    --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none \
-    --force-overwrite=true -o "$prof/triton-eager$SUFFIX.%q{SLURM_PROCID}" -- --nvtx \
-    > "$prof/triton-eager$SUFFIX.log" 2>&1
-  echo "triton-eager$SUFFIX profile exit $?: $(grep -h 'ranks=' "$prof/triton-eager$SUFFIX.log")"
-  triton bicgstab_pipelined_graph.py "$PROFILE_ITERATIONS" 0 nsys profile \
-    --trace=cuda,nvtx,osrt --cuda-graph-trace=node --sample=none --cpuctxsw=none \
-    --force-overwrite=true -o "$prof/triton-nodes$SUFFIX.%q{SLURM_PROCID}" -- --nvtx \
-    > "$prof/triton-nodes$SUFFIX.log" 2>&1
-  echo "triton-nodes$SUFFIX profile exit $?: $(grep -h 'ranks=' "$prof/triton-nodes$SUFFIX.log")"
-  fi
+  # The Triton solvers: NCCL GIN (triton-*) and Aboleth (aboleth-*), eager
+  # and graph (traced node by node), sharing the time step's SpMV tuning
+  # (or the first profiled run's).
+  for kind in triton aboleth; do
+    [[ $PROFILE_SOLVERS == *" $kind "* ]] || continue
+    eager=bicgstab_pipelined.py graph=bicgstab_pipelined_graph.py
+    [[ $kind == aboleth ]] && eager=bicgstab_pipelined_aboleth.py \
+      graph=bicgstab_pipelined_aboleth_graph.py
+    for run in eager:$eager nodes:$graph; do
+      name=$kind-${run%%:*}$SUFFIX
+      graph_trace=()
+      [[ ${run%%:*} == nodes ]] && graph_trace=(--cuda-graph-trace=node)
+      triton "${run#*:}" "$PROFILE_ITERATIONS" 0 nsys profile \
+        --trace=cuda,nvtx,osrt "${graph_trace[@]}" --sample=none --cpuctxsw=none \
+        --force-overwrite=true -o "$prof/$name.%q{SLURM_PROCID}" -- --nvtx \
+        --spmv-configs "$out/spmv-configs$SUFFIX.json" > "$prof/$name.log" 2>&1
+      echo "$name profile exit $?: $(grep -h 'ranks=' "$prof/$name.log")"
+    done
+  done
   ls "$prof"/*.nsys-rep | xargs -P 16 -I{} sh -c \
     'nsys export -t sqlite -f true -o "${1%.nsys-rep}.sqlite" "$1" > /dev/null 2>&1' _ {}
  done

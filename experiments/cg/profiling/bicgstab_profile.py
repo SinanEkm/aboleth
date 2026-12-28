@@ -8,7 +8,8 @@ one per rank).
 Every solver found in the directory is reported: aCG eager
 (acgbicg-rr-{2s,3s}), aCG with CUDA graphs (acgbicg-rr-graph-{2s,3s}),
 Triton eager (triton-eager-rr) and Triton with CUDA graphs
-(triton-nodes-rr). The graphs are traced node by node
+(triton-nodes-rr), and the same with Aboleth communication
+(aboleth-eager-rr, aboleth-nodes-rr). The graphs are traced node by node
 (--cuda-graph-trace=node), so their kernels show up one by one.
 
 Iterations start at the first update of the iteration (aCG's p, s, z
@@ -48,7 +49,7 @@ START = ("acgsolvercuda_pipelined_bicgstab_psz_update_kernel",
 CATEGORIES = [  # (category, name pattern), first match wins
     ("spmv", r"csrmv|spmv|csr_partition|vector_scalar_multiply"),
     ("halo", r"SendRecv|halo"),
-    ("allreduce", r"AllReduce|allreduce"),
+    ("allreduce", r"AllReduce|allreduce|reduce_(all|butterfly|gather|leaders|broadcast)_kernel"),
     ("dots", r"dot_kernel|reduce_1Block|reduce_partials"),
     ("update", r"bicgstab_(psz|qy|xrw|pszqy)"),
     ("scalars", r"bicgstab_scalars"),
@@ -118,7 +119,8 @@ ORDER = ["iterations", "wall", "wall, median", "GPU idle",
          *("kernels: " + c for c, _ in CATEGORIES), "kernels: other",
          "host blocked", "launch calls", "API calls"]
 SOLVERS = ("acgbicg-rr-2s", "acgbicg-rr-3s", "acgbicg-rr-graph-2s",
-           "acgbicg-rr-graph-3s", "triton-eager-rr", "triton-nodes-rr")
+           "acgbicg-rr-graph-3s", "triton-eager-rr", "triton-nodes-rr",
+           "aboleth-eager-rr", "aboleth-nodes-rr")
 
 
 def main():
