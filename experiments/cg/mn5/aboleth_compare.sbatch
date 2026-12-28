@@ -19,6 +19,8 @@
 #   triton-aboleth  cg_pipelined_aboleth.py (Aboleth, CUDA graphs)
 #   triton-aboleth-inplace  the same with ABOLETH_CG_STREAMS=0 (its launches
 #                   on the caller's stream, as before the side streams)
+#   triton-aboleth-noreuse  the same with ABOLETH_CG_REUSE=1 (no declared
+#                   reuse on the halo send)
 # OUT_TAG=-x writes to $RESULTS/<matrix>/np<GPUS>/aboleth-x.
 #
 # ITERATIONS (10,000) iterations each, as RESULTS.md section 12. The two
@@ -129,17 +131,19 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   acg_x=()
   rm -f "$out/spmv-configs.json"
   [[ -s $out/acg-2s-x.mtx ]] && acg_x=(--acg-x "$out/acg-2s-x.mtx")
-  for run in triton-nccl triton-aboleth triton-aboleth-inplace; do
+  for run in triton-nccl triton-aboleth triton-aboleth-inplace \
+      triton-aboleth-noreuse; do
     [[ $RUNS == *" $run "* ]] || continue
     script=cg_pipelined_graph.py
     [[ $run == triton-aboleth* ]] && script=cg_pipelined_aboleth.py
     (if [[ $run == *-inplace ]]; then export ABOLETH_CG_STREAMS=0; fi
+     if [[ $run == *-noreuse ]]; then export ABOLETH_CG_REUSE=1; fi
      triton "$script" "${acg_x[@]}" --spmv-configs "$out/spmv-configs.json" \
        --out "$out/$run" > "$out/$run.log" 2>&1)
     echo "$run exit $?: $(grep -h 'ranks=' "$out/$run.log")"
     grep -h "aboleth peers\|staged\|doorbell" "$out/$run.log" | head -3
   done
-  for b in triton-aboleth triton-aboleth-inplace; do
+  for b in triton-aboleth triton-aboleth-inplace triton-aboleth-noreuse; do
     [[ -s $out/triton-nccl/x.npy && -s $out/$b/x.npy ]] || continue
     python - "$out/triton-nccl" "$out/$b" <<'EOF'
 import sys
