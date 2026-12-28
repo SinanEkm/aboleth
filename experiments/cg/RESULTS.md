@@ -123,6 +123,17 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
     GPU about equally idle on 16–32 GPUs, so Triton's lead comes from its
     fused dot products, SpMV and GIN halo. In aCG's graphs the NCCL halo
     starts about 45 µs late, which the 2-stream variant cannot hide.
+- **Aboleth Tier 2 communication** (section 17, 2026-12-25/26): the
+  pipelined CG and BiCGStab with their halo and reductions written as
+  Aboleth put/signal/wait operations instead of NCCL device-API calls give
+  NCCL GIN's results bit for bit on 1–32 GPUs. With CUDA graphs they match
+  NCCL GIN within a node (within 1.5%) and are 1–26% slower across nodes,
+  where MN5 makes Aboleth ring the NIC doorbell from a host thread (not
+  profiled). CG with Aboleth is still faster than aCG at every point
+  (1–26%); BiCGStab with Aboleth beats aCG's fastest on 4 GPUs (3–4%) and
+  on Serena at 32 (12%), and is 4–22% slower at the other cross-node
+  points. Eager Aboleth BiCGStab is 1.5–2.7× slower than eager NCCL
+  across nodes, likely host time per launch (not measured).
 - **The cardiac matrix heart12 on 32 GPUs** (section 16, 2026-12-26;
   139.6M rows, 2.1G nonzeros, 30–100× the SuiteSparse matrices): Triton's
   graph BiCGStab takes 1966 µs per iteration with NCCL GIN and 2075 with
@@ -2574,8 +2585,8 @@ aCG eager and with CUDA graphs (2- and 3-stream), and the Triton solver
 eager and with CUDA graphs, with NCCL GIN and with Aboleth.
 
 - **The Aboleth versions** (`bicgstab_pipelined_aboleth.py`,
-  `bicgstab_pipelined_aboleth_graph.py`) are the Triton solver of sections
-  14–15 with its halo exchange and reductions written as Aboleth Tier 2
+  `bicgstab_pipelined_aboleth_graph.py`; section 17) are the Triton solver
+  of sections 14–15 with its halo exchange and reductions written as Aboleth Tier 2
   operations (`aboleth.put`/`signal`/`wait`) inside the Triton kernels
   instead of NCCL device-API calls: the same kernels, order and sums.
 - **Same tuning, same bits:** the four Triton runs share one SpMV tuning
@@ -2652,6 +2663,165 @@ The same job on 256 GPUs (64 nodes, `acc_ehpc`, job `50646065`) was
 submitted on 2026-12-26 after the 32-GPU check passed. As of 2026-12-28 it
 is waiting for nodes, with an estimated start of 2026-12-29 20:54.
 
+## 17. Aboleth Tier 2 communication: pipelined CG and BiCGStab (2026-12-25/26)
+
+The Triton solvers of sections 12 and 15 do all their communication from
+inside their kernels, through NCCL's device API (GIN). Here the same
+solvers have that communication written as Aboleth Tier 2 operations
+instead (`aboleth.put`, `put_inline`, `signal`, `wait`, `wait_signal`;
+`docs/TIERS.md`), which Aboleth's compiler plans and lowers:
+
+| Solver | NCCL GIN version | Aboleth version |
+|---|---|---|
+| Pipelined CG (aCG's `acg-pipelined`) | `cg_pipelined_graph.py` (section 12) | `cg_pipelined_aboleth.py` (graphs; `graph=False` eager) |
+| Pipelined BiCGStab with replacement (aCG's `acg-pipelined-bicgstab-rr`) | `bicgstab_pipelined.py`, `bicgstab_pipelined_graph.py` (sections 14–15) | `bicgstab_pipelined_aboleth.py`, `bicgstab_pipelined_aboleth_graph.py` |
+
+### What changed, and what did not
+
+- **Only the communication.** The kernels, streams, order, CUDA graphs,
+  convergence test and residual replacement are the NCCL versions'. The
+  BiCGStab version passes an Aboleth exchange with the same interface to
+  `bicgstab_pipelined.solve` (`make_exchange`).
+- **Halo exchange:** a send kernel packs each neighbour's border values
+  into a registered arena, `put`s them into the neighbour's ghosts and
+  `signal`s the epoch (from device counters, as the graphs need) into its
+  flag; a wait kernel `wait_signal`s each neighbour's flag.
+- **Reductions:** CG's pair (γ, δ) goes inside the command (`put_inline`);
+  BiCGStab's 1, 2 or 5 values are staged in the arena and `put`. On one
+  node a butterfly (or all-to-all for a non-power-of-two count); across
+  nodes a P2P gather to each node's first rank, an RDMA butterfly between
+  those, and a P2P broadcast, as the NCCL kernels. The sums are in the same
+  order.
+- **One transport per kernel.** Aboleth compiles each kernel for one
+  transport, so communication spanning P2P (same node) and RDMA (other
+  nodes) is one launch per transport, each inside
+  `world.compilation(peers=...)`: the halo send is up to two launches and
+  the cross-node reduction three.
+- **Staged doorbells on MareNostrum 5.** MN5 refuses to map the NIC's
+  doorbell register into the GPU (`cudaHostRegister: operation not
+  permitted`; it needs root or a driver option). Aboleth then falls back
+  to staged submission: the kernel still builds every RDMA request and
+  polls its completion, and a host thread performs the doorbell store.
+  NCCL GIN has no such step. P2P within a node is unaffected.
+- **Two other changes made the comparison possible:**
+  - Each run tunes its SpMV block sizes by timing, so two runs could sum
+    rows in different orders: two NCCL runs on the same nodes differed
+    from pass 4 on. `cg_dist.py --spmv-configs FILE` lets a second run
+    reuse the first's tuning, and the jobs below share one tuning between
+    the NCCL and Aboleth runs.
+  - Aboleth's device-library build picked up MN5's system `llvm-link`
+    (LLVM 14), which cannot read Triton's LLVM 23 bitcode. An `llvm-link`
+    of another LLVM version now counts as missing
+    (`python/aboleth/device_library.py`).
+
+### Correctness
+
+- **Tests (local, 4 A100s):** `test_cg_pipelined_aboleth` (5 tests) and
+  `test_bicgstab_pipelined_aboleth` (5 tests) run the NCCL versions'
+  multi-rank tests, against the PyTorch transcription of aCG (and, for
+  BiCGStab, graph against eager), and check the bits against the NCCL
+  version on 3 and 4 ranks. All pass with P2P, and again with every peer
+  over the local RDMA NIC (`ABOLETH_CG_TRANSPORT=rdma`,
+  `ABOLETH_RDMA_SUBMIT=staged`).
+- **Across nodes (MN5, 16 GPUs on 4 nodes):** `aboleth/test_exchange.py`
+  puts, signals and waits between every pair of ranks, 1,000 rounds. Each
+  rank reached its 3 same-node peers over P2P and the 12 others over RDMA,
+  and every value arrived. Every peer over RDMA was also correct. (Eager,
+  one round per launch: 119.1 and 88.9 µs per round.)
+- **Same bits as NCCL GIN on MN5, at every point:** x and the whole r.r
+  history, for CG (12 runs: 3 matrices × 1, 4, 16, 32 GPUs) and for
+  BiCGStab eager and graph (24 pairs), and for heart12 (section 16).
+  CG's x agrees with aCG's to 5.8e-6–1.5e-2 (relative), as section 12's
+  did; its error against x = 1 is the NCCL version's.
+
+### Pipelined CG: time per iteration, MareNostrum 5 H100s (10,000 iterations)
+
+All four solvers in one job per GPU count, on the same nodes
+(`mn5/aboleth_compare.sbatch`; jobs `50587698` (1 GPU), `50585716` (4),
+`50586015` (16, 4 nodes), `50587037` (32, 8 nodes)). aCG 2-stream is the
+baseline `acg-pipelined`; "PCG 3-stream" is the artifact's pipelined PCG
+with `--comm nccl-split` (section 12: slower than the baseline at every
+point, kept for reference). µs per iteration:
+
+| Matrix | GPUs | aCG pipelined, 2-stream | aCG PCG, 3-stream | Triton NCCL GIN, graphs | **Triton Aboleth, graphs** | Aboleth / NCCL | Aboleth / aCG |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Serena | 1 | 692.1 | 785.3 | 686.7 | **686.4** | 1.00× | 0.99× |
+| Serena | 4 | 195.9 | 264.0 | 193.7 | **191.8** | 0.99× | 0.98× |
+| Serena | 16 | 114.6 | 141.6 | 87.9 | **103.7** | 1.18× | 0.90× |
+| Serena | 32 | 108.7 | 136.5 | 84.6 | **80.4** | 0.95× | 0.74× |
+| Bump_2911 | 1 | 1402.3 | 1564.4 | 1350.2 | **1350.3** | 1.00× | 0.96× |
+| Bump_2911 | 4 | 366.1 | 447.7 | 363.3 | **361.5** | 1.00× | 0.99× |
+| Bump_2911 | 16 | 149.1 | 183.6 | 117.7 | **138.3** | 1.18× | 0.93× |
+| Bump_2911 | 32 | 125.6 | 152.3 | 107.6 | **109.2** | 1.01× | 0.87× |
+| Queen_4147 | 1 | 3153.4 | 3370.5 | 3117.1 | **3117.1** | 1.00× | 0.99× |
+| Queen_4147 | 4 | 812.0 | 906.7 | 794.8 | **793.5** | 1.00× | 0.98× |
+| Queen_4147 | 16 | 246.1 | 290.3 | 225.6 | **243.2** | 1.08× | 0.99× |
+| Queen_4147 | 32 | 172.7 | 194.9 | 132.2 | **163.3** | 1.24× | 0.95× |
+
+- **Within a node (1 and 4 GPUs) Aboleth matches NCCL GIN** to within 1%.
+- **Across nodes it is slower** by 8–18% at 16 GPUs and 1–24% at 32,
+  except Serena on 32 (5% faster). It is still faster than aCG at every
+  point (by 1–26%).
+- The NCCL GIN numbers repeat section 12's within 5%.
+
+### Pipelined BiCGStab: time per iteration, MareNostrum 5 H100s (1,000 iterations, `-rr`)
+
+All eight solvers in one job per GPU count, on the same nodes
+(`mn5/bicgstab_compare.sbatch`; jobs `50643401` (1 GPU), `50642280` (4),
+`50642659` (16), `50642929` (32)): aCG eager and aCG's own CUDA-graph
+solver (section 15), 2- and 3-stream, and Triton eager and graph with
+NCCL GIN and with Aboleth. µs per iteration:
+
+| Matrix | GPUs | aCG eager 2s / 3s | aCG graph 2s / 3s | NCCL GIN eager / graph | Aboleth eager / graph |
+|---|---:|---:|---:|---:|---:|
+| Serena | 1 | 1456 / 1458 | 1434 / 1435 | 1367 / 1362 | 1368 / 1363 |
+| Serena | 4 | 432 / 434 | 417 / 402 | 465 / 392 | 521 / **387** |
+| Serena | 16 | 234 / 188 | 272 / 184 | 298 / **166** | 814 / 197 |
+| Serena | 32 | 228 / 205 | 261 / 193 | 328 / **167** | 826 / 169 |
+| Bump_2911 | 1 | 2946 / 2949 | 2927 / 2924 | 2664 / 2660 | 2666 / 2661 |
+| Bump_2911 | 4 | 781 / 764 | 758 / 747 | 778 / 726 | 850 / **723** |
+| Bump_2911 | 16 | 323 / 278 | 364 / **251** | 314 / 253 | 852 / 276 |
+| Bump_2911 | 32 | 277 / 217 | 312 / **208** | 336 / 215 | 907 / 235 |
+| Queen_4147 | 1 | 6569 / 6566 | 6544 / 6544 | 6247 / 6243 | 6249 / 6244 |
+| Queen_4147 | 4 | 1685 / 1697 | 1663 / 1662 | 1646 / 1609 | 1726 / **1607** |
+| Queen_4147 | 16 | 564 / 506 | 592 / 473 | 570 / **464** | 841 / 494 |
+| Queen_4147 | 32 | 379 / 309 | 421 / 283 | 360 / **273** | 889 / 344 |
+
+- **Graph against graph:** Aboleth matches NCCL GIN on 1 and 4 GPUs (within
+  1.5%) and is 3–4% faster than aCG's fastest on 4. Across nodes it is
+  1–26% slower than NCCL GIN, and against aCG's fastest it is 12% faster
+  on Serena at 32 GPUs and 4–22% slower at the other five points.
+- **Eager against eager, Aboleth is much slower:** 12% slower than eager
+  NCCL GIN on 4 GPUs (521 against 465 µs on Serena) and 814–907 µs across
+  nodes, 1.5–2.7× eager NCCL. The likely cause is host time per launch:
+  each Aboleth launch goes through a `world.compilation` scope in Python,
+  and across nodes a reduction is three launches and a halo send two. A
+  graph replays them without Python, which is why the graph versions do
+  not show it. Not measured yet.
+- **The NCCL GIN graph numbers are within 1–4% of section 15's** at 32
+  GPUs (167 / 215 / 273 against 162.0 / 206.3 / 270.6 µs, earlier jobs on
+  other nodes).
+
+### What this shows, and what it does not
+
+- **The port is exact.** Aboleth gives NCCL GIN's results bit for bit on
+  1–32 GPUs (and on heart12's 32), with the same kernels and order.
+- **On one node, Aboleth costs nothing** with graphs: it matches NCCL
+  GIN, and so beats aCG by what sections 12 and 15 found. Eager BiCGStab
+  is the exception (12% slower on 4 GPUs).
+- **Across nodes it is slower than NCCL GIN, by up to 26%.** The likely
+  cause is the staged doorbell, a host round trip per RDMA submission
+  that NCCL GIN does not make; heart12 (section 16), where communication
+  is a small share of the iteration, shows only a 5% gap. Not profiled:
+  the cause is not confirmed.
+- **No Aboleth optimization was studied.** These runs use Aboleth's
+  default pass pipeline (`docs/COMPILER_SEMANTICS.md`); which passes fire
+  on these kernels, and what turning them off or adding new ones does, is
+  not measured.
+- **Each number is one run.** The 1-GPU columns, with no communication,
+  show the run-to-run noise is small on one GPU; across nodes it was
+  10% between jobs on different nodes in section 15.
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -2672,6 +2842,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
 | Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/`; 2-/3-stream comparison (2026-12-09): `results/<m>/np{1,4,16,32}/{acg-2s,acgpcg-2s,acgpcg-3s}.log`, `acg-2s-x.mtx`, `triton-pipelined-graph-c/`, jobs `49914248`, `49914726`, `49915362`, `49916494`; profiles in `results/<m>/np{4,16,32}/profile-pipelined/` and copied to `~/matrices/<m>/profile-pipelined/np{4,16,32}/` (np32 without the SQLite exports) |
 | aCG's CUDA-graph BiCGStab (section 15) | MareNostrum 5 home `/home/koc/koc037305`: binary and source in `acg-graph-new/`, outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr[-graph]-{2s,3s}.log`; `check-*.log` at 16 GPUs for Serena), job logs in `cg-logs/` (`50224208`, `50224453`, `50224656`, `50224876`, `50225118`; profiles `50408775`, `50409680`, `50410076`, with `summary.txt` in `cg-results/<m>/np{4,16,32}/bicgstab/profile/`, traces deleted on MN5, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{4,16,32}/profile/`). The Triton numbers and the profiles are the 2026-12-10 jobs' in scratch `results/<m>/np{1,4,16,32}/bicgstab/` (`49953210`, `49953540`, `49953925`, `49954261`; profiles `49954660`, `49955398`, `49960205`; traces deleted on MN5, `summary.txt` kept; logs, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`); the new aCG logs also copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{1,4,16,32}/` |
+| Aboleth Tier 2 (section 17) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: Aboleth build in `aboleth/` (logs in `aboleth/logs/`), CG outputs in `cg-results/<m>/np{1,4,16,32}/aboleth/`, BiCGStab outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`triton-bicgstab[-aboleth]-rr[-graph]/` and `.log`, `spmv-configs-rr.json`), job logs in `cg-logs/` (check `50585633`; CG `50587698`, `50585716`, `50586015`, `50587037`; BiCGStab `50643401`, `50642280`, `50642659`, `50642929`); logs and results (no x) copied to `~/matrices/<m>/aboleth/{cg,bicgstab}/np{1,4,16,32}/`, job logs to `~/matrices/aboleth-logs/` |
 | heart12 (section 16) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: pieces in `matrices/heart12/heart12-parts{32,64,128,256}/` (logs beside them), outputs in `cg-results/heart12/np32/bicgstab/`, job logs in `cg-logs/` (partition `50643931`, 32 GPUs `50645238`); logs, results and `meta.json` copied to `~/matrices/heart12/` |
 | Pipelined BiCGStab with replacement (section 14) | MareNostrum 5: `results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr-{2s,3s}.log`, `triton-bicgstab-rr[-graph]/` and `.log`; at 4 and 32 GPUs the runs to 1e-9, `*-rr-2s-tol.log`, `triton-bicgstab-rr-graph[-nocap]-tol/`, which at 32 GPUs hold the 60,000-iteration runs, the 10,000-iteration ones only in job log `49922379`; at 32 GPUs the plain files are now job `49923565`'s), cross-node check `pipelined-check-49921623/`, job logs in `logs/` (`49921623`, `49921661`, `49921968`, `49922288`, `49922379`, `49923340`, `49923565`); copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`, section 13's 32-GPU plain runs moved to `np32-job49920928/` |
 | Pipelined BiCGStab (section 13) | MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-{2s,3s}.log`, `triton-bicgstab[-graph]/` and `.log`; at 4 GPUs also the runs to 1e-9, `*-tol*`), cross-node checks in `pipelined-check-{49919800,49919883}/`, job logs in `logs/`; copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/` |
@@ -2684,3 +2855,6 @@ single-GPU comparisons with `compare_acg.py`; partitions with
 The tests run with
 `cd experiments/cg && ../../.venv/bin/python -m unittest -v test_partition test_cg_dist test_cg_graph test_cg_gin test_cg_pipelined test_cg_pipelined_graph test_bicgstab_pipelined`
 (`test_cg_gin` and the `test_cg_pipelined*` and `test_bicgstab_pipelined` tests need `gin/build.sh` to have been run).
+The Aboleth versions' tests (section 17) are `test_cg_pipelined_aboleth`
+and `test_bicgstab_pipelined_aboleth`; add `ABOLETH_CG_TRANSPORT=rdma
+ABOLETH_RDMA_SUBMIT=staged` to run them with every peer over RDMA.

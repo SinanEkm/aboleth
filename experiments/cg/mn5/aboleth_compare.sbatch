@@ -12,8 +12,9 @@
 #
 #   acg-2s          baseline aCG, --solver acg-pipelined --comm nccl
 #   acgpcg-3s       SC'26 artifact aCG, --solver acg-pipelined-preconditioned
-#                   --preconditioner 0 --comm nccl-split (three streams; the
-#                   faster aCG from 16 GPUs on, RESULTS.md section 12)
+#                   --preconditioner 0 --comm nccl-split (three streams; its
+#                   pipelined PCG, slower than acg-2s at every point in
+#                   RESULTS.md section 12, kept for reference)
 #   triton-nccl     cg_pipelined_graph.py (NCCL GIN, CUDA graphs)
 #   triton-aboleth  cg_pipelined_aboleth.py (Aboleth, CUDA graphs)
 #
