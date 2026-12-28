@@ -405,6 +405,43 @@ especially on Serena (2.80× on 4 GPUs against 3.64× for Queen).
   (`cg_pipelined_graph.py`, section 12; faster than aCG's pipelined solver
   from 1 to 32 GPUs). Not profiled yet.
 
+## Next: Aboleth optimizations to try (the user's to-do, 2026-12-28)
+
+The user chose these as the next experiments, after the Aboleth Tier 2
+solvers (`RESULTS.md` section 17) turned out slower than NCCL GIN across
+nodes. Ablation (each switch flipped, kernels compiled and compared,
+2026-12-28): of Aboleth's 20 `ABOLETH_PASSES` switches only
+`invariant-descriptors` (on) and `vector-wqe-stores` (off) change our 9
+communication kernels, and only over RDMA; over P2P none does. The rest
+need repeated sends inside one kernel (loops, declared reuse, several sends
+to one peer), and our solvers launch a kernel per exchange with one
+put + signal per peer, then a plain `aboleth.wait(s)`.
+
+1. **Declared reuse** (`completion-planning`, `materialize-completion`):
+   `aboleth.wait(s, iteration=epoch, reuse=SLOTS)` with the device-loaded
+   epoch the graphs already keep (allowed, `docs/COMPILER_SEMANTICS.md`),
+   so the halo send waits for its CQE only every few iterations; needs the
+   final drain (`CompiledPhase.retirement_manifest`) at teardown. The one
+   pass that fits the current structure.
+2. **One kernel for both transports:** export the P2P and RDMA parts as
+   device functions (`docs/TIERS.md`, inline fragment / device function)
+   and call both from one halo-send kernel and one reduction kernel, as
+   NCCL GIN does, instead of one launch per transport.
+3. **`vector-wqe-stores`** (off by default): 16-byte RDMA-write WQE stores;
+   changes 3 of our RDMA kernels. Time it on and off.
+4. **`endpoint-fanout`** for large halos (heart12): splitting a transfer
+   over several NIC queues; does not fire on today's kernels, check whether
+   it would with a record domain.
+5. **A persistent solve** (one kernel looping over iterations) would bring
+   in `elide-epochs`, `defer-announcement` and `coalesce-submissions`;
+   a large redesign.
+6. **Keep SMs free:** cap the SpMV grid so communication kernels can start
+   while it runs (an alternative to the stream fix below).
+
+Already tried (fix 1 of section 17's profile): the Aboleth launches on
+their own highest-priority streams (`cg_pipelined_aboleth.SideStreams`,
+cross-node halo part first; `ABOLETH_CG_STREAMS=0` turns it off).
+
 ## Gotchas learned so far
 
 - Background wait loops of the form `while pgrep -f …` match their own
