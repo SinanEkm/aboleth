@@ -19,8 +19,10 @@
 #   triton-aboleth  cg_pipelined_aboleth.py (Aboleth, CUDA graphs)
 #   triton-aboleth-inplace  the same with ABOLETH_CG_STREAMS=0 (its launches
 #                   on the caller's stream, as before the side streams)
-#   triton-aboleth-noreuse  the same with ABOLETH_CG_REUSE=1 (no declared
-#                   reuse on the halo send)
+#   triton-aboleth-reuse    the same with ABOLETH_CG_REUSE=4 (declared reuse
+#                   on the halo send)
+#   triton-aboleth-noreuse  the same with ABOLETH_CG_REUSE=1 (explicitly off,
+#                   when ABOLETH_CG_REUSE is overridden in the environment)
 #   triton-aboleth-onekernel  the same with ABOLETH_CG_REDUCE=rdma (the
 #                   reduction as one kernel over a second, all-RDMA World)
 # OUT_TAG=-x writes to $RESULTS/<matrix>/np<GPUS>/aboleth-x.
@@ -110,6 +112,49 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   out=$RESULTS/$m/np$GPUS/aboleth${OUT_TAG:-}
   mkdir -p "$out"
   echo "=== $m, $GPUS GPU(s) ($(date +%T))"
+  if [[ $STEPS == *" time "* ]]; then
+    if [[ $RUNS == *" acg-2s "* ]]; then
+      acg > "$out/acg-2s-x.raw" 2> "$out/acg-2s.log"
+      echo "acg-2s exit $?: $(grep -h 'total solver time' "$out/acg-2s.log")"
+      sed -n '/^%%MatrixMarket/,$p' "$out/acg-2s-x.raw" |
+        grep -E '^(%|[-+0-9.eE ]+$)' > "$out/acg-2s-x.mtx" && rm "$out/acg-2s-x.raw"
+    fi
+    if [[ $RUNS == *" acgpcg-3s "* ]]; then
+      acgpcg_3s > /dev/null 2> "$out/acgpcg-3s.log"
+      echo "acgpcg-3s exit $?: $(grep -h 'total solver time' "$out/acgpcg-3s.log")"
+    fi
+    acg_x=()
+    rm -f "$out/spmv-configs.json"
+    [[ -s $out/acg-2s-x.mtx ]] && acg_x=(--acg-x "$out/acg-2s-x.mtx")
+    for run in triton-nccl triton-aboleth triton-aboleth-inplace \
+        triton-aboleth-reuse triton-aboleth-noreuse triton-aboleth-onekernel; do
+      [[ $RUNS == *" $run "* ]] || continue
+      script=cg_pipelined_graph.py
+      [[ $run == triton-aboleth* ]] && script=cg_pipelined_aboleth.py
+      (if [[ $run == *-inplace ]]; then export ABOLETH_CG_STREAMS=0; fi
+       if [[ $run == *-reuse ]]; then export ABOLETH_CG_REUSE=4; fi
+       if [[ $run == *-noreuse ]]; then export ABOLETH_CG_REUSE=1; fi
+       if [[ $run == *-onekernel ]]; then export ABOLETH_CG_REDUCE=rdma; fi
+       triton "$script" "${acg_x[@]}" --spmv-configs "$out/spmv-configs.json" \
+         --out "$out/$run" > "$out/$run.log" 2>&1)
+      echo "$run exit $?: $(grep -h 'ranks=' "$out/$run.log")"
+      grep -h "aboleth peers\|staged\|doorbell" "$out/$run.log" | head -3
+    done
+    for b in triton-aboleth triton-aboleth-inplace triton-aboleth-reuse \
+        triton-aboleth-noreuse triton-aboleth-onekernel; do
+      [[ -s $out/triton-nccl/x.npy && -s $out/$b/x.npy ]] || continue
+      python - "$out/triton-nccl" "$out/$b" <<'EOF'
+import sys
+import numpy as np
+a, b = sys.argv[1:3]
+same = all(np.array_equal(np.load(f"{a}/{n}"), np.load(f"{b}/{n}"))
+           for n in ("x.npy", "history.npy"))
+print(f"triton-nccl and {b.rsplit('/', 1)[1]}: "
+      f"{'same bits' if same else 'DIFFERENT'}")
+EOF
+    done
+    rm -f "$out"/triton-*/x.npy  # large; the comparison is done
+  fi
   if [[ $STEPS == *" profile "* ]] && ((GPUS > 1)); then
     mkdir -p "$out/profile"
     [[ $RUNS == *" triton-nccl "* ]] && traced nccl-nodes cg_pipelined_graph.py
@@ -119,46 +164,5 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
     ls "$out"/profile/*.nsys-rep | xargs -P 16 -I{} sh -c \
       'nsys export -t sqlite -f true -o "${1%.nsys-rep}.sqlite" "$1" > /dev/null 2>&1' _ {}
   fi
-  [[ $STEPS == *" time "* ]] || continue
-  if [[ $RUNS == *" acg-2s "* ]]; then
-    acg > "$out/acg-2s-x.raw" 2> "$out/acg-2s.log"
-    echo "acg-2s exit $?: $(grep -h 'total solver time' "$out/acg-2s.log")"
-    sed -n '/^%%MatrixMarket/,$p' "$out/acg-2s-x.raw" |
-      grep -E '^(%|[-+0-9.eE ]+$)' > "$out/acg-2s-x.mtx" && rm "$out/acg-2s-x.raw"
-  fi
-  if [[ $RUNS == *" acgpcg-3s "* ]]; then
-    acgpcg_3s > /dev/null 2> "$out/acgpcg-3s.log"
-    echo "acgpcg-3s exit $?: $(grep -h 'total solver time' "$out/acgpcg-3s.log")"
-  fi
-  acg_x=()
-  rm -f "$out/spmv-configs.json"
-  [[ -s $out/acg-2s-x.mtx ]] && acg_x=(--acg-x "$out/acg-2s-x.mtx")
-  for run in triton-nccl triton-aboleth triton-aboleth-inplace \
-      triton-aboleth-noreuse triton-aboleth-onekernel; do
-    [[ $RUNS == *" $run "* ]] || continue
-    script=cg_pipelined_graph.py
-    [[ $run == triton-aboleth* ]] && script=cg_pipelined_aboleth.py
-    (if [[ $run == *-inplace ]]; then export ABOLETH_CG_STREAMS=0; fi
-     if [[ $run == *-noreuse ]]; then export ABOLETH_CG_REUSE=1; fi
-     if [[ $run == *-onekernel ]]; then export ABOLETH_CG_REDUCE=rdma; fi
-     triton "$script" "${acg_x[@]}" --spmv-configs "$out/spmv-configs.json" \
-       --out "$out/$run" > "$out/$run.log" 2>&1)
-    echo "$run exit $?: $(grep -h 'ranks=' "$out/$run.log")"
-    grep -h "aboleth peers\|staged\|doorbell" "$out/$run.log" | head -3
-  done
-  for b in triton-aboleth triton-aboleth-inplace triton-aboleth-noreuse \
-      triton-aboleth-onekernel; do
-    [[ -s $out/triton-nccl/x.npy && -s $out/$b/x.npy ]] || continue
-    python - "$out/triton-nccl" "$out/$b" <<'EOF'
-import sys
-import numpy as np
-a, b = sys.argv[1:3]
-same = all(np.array_equal(np.load(f"{a}/{n}"), np.load(f"{b}/{n}"))
-           for n in ("x.npy", "history.npy"))
-print(f"triton-nccl and {b.rsplit('/', 1)[1]}: "
-      f"{'same bits' if same else 'DIFFERENT'}")
-EOF
-  done
-  rm -f "$out"/triton-*/x.npy  # large; the comparison is done
 done
 echo "=== done ($(date +%T))"

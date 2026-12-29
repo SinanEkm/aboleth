@@ -61,8 +61,8 @@
 # "aboleth" for the Aboleth versions, "aboleth-inplace" for them with
 # ABOLETH_CG_STREAMS=0). SKIP_ACG=1 leaves out the aCG timing
 # runs, INPLACE=1 adds the Aboleth versions with ABOLETH_CG_STREAMS=0,
-# NOREUSE=1 those with ABOLETH_CG_REUSE=1, ONEKERNEL=1 those with
-# ABOLETH_CG_REDUCE=rdma, and
+# REUSE=1 those with ABOLETH_CG_REUSE=4, NOREUSE=1 those with
+# ABOLETH_CG_REUSE=1, ONEKERNEL=1 those with ABOLETH_CG_REDUCE=rdma, and
 # OUT_TAG=-x writes to $RESULTS/<matrix>/np<GPUS>/bicgstab-x. The artifact's acg-cuda writes no x, so its runs
 # are compared by their residuals. Outputs go to $RESULTS (env.sh; default
 # $WORK/results). Submit from $CODE (default $WORK/code):
@@ -164,8 +164,13 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
   [[ ${INPLACE:-0} == 1 ]] && PROGRAMS+=(
     triton-bicgstab-aboleth-inplace$SUFFIX:bicgstab_pipelined_aboleth.py
     triton-bicgstab-aboleth-inplace$SUFFIX-graph:bicgstab_pipelined_aboleth_graph.py)
+  # REUSE=1: also the Aboleth versions with declared reuse on the halo
+  # send (ABOLETH_CG_REUSE=4: four send buffers per slot).
+  [[ ${REUSE:-0} == 1 ]] && PROGRAMS+=(
+    triton-bicgstab-aboleth-reuse$SUFFIX:bicgstab_pipelined_aboleth.py
+    triton-bicgstab-aboleth-reuse$SUFFIX-graph:bicgstab_pipelined_aboleth_graph.py)
   # NOREUSE=1: also the Aboleth versions without declared reuse on the halo
-  # send (ABOLETH_CG_REUSE=1: one send buffer, a completion every launch).
+  # send (ABOLETH_CG_REUSE=1: explicitly off).
   [[ ${NOREUSE:-0} == 1 ]] && PROGRAMS+=(
     triton-bicgstab-aboleth-noreuse$SUFFIX:bicgstab_pipelined_aboleth.py
     triton-bicgstab-aboleth-noreuse$SUFFIX-graph:bicgstab_pipelined_aboleth_graph.py)
@@ -208,6 +213,7 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
     for entry in "${PROGRAMS[@]}"; do
       name=${entry%%:*}
       (if [[ $name == *-inplace* ]]; then export ABOLETH_CG_STREAMS=0; fi
+       if [[ $name == *-reuse* ]]; then export ABOLETH_CG_REUSE=4; fi
        if [[ $name == *-noreuse* ]]; then export ABOLETH_CG_REUSE=1; fi
        if [[ $name == *-onekernel* ]]; then export ABOLETH_CG_REDUCE=rdma; fi
        triton "${entry#*:}" "$ITERATIONS" 0 -- \
@@ -216,9 +222,10 @@ for m in ${MATRICES_TO_RUN:-Serena Bump_2911 Queen_4147}; do
       echo "$name exit $?: $(grep -h 'ranks=' "$out/$name.log")"
     done
     grep -h "aboleth peers" "$out/triton-bicgstab-aboleth$SUFFIX.log" | head -1 | cut -c1-200
-    for pair in "" -graph -inplace -inplace-graph -noreuse -noreuse-graph \
-        -onekernel -onekernel-graph; do
+    for pair in "" -graph -inplace -inplace-graph -reuse -reuse-graph \
+        -noreuse -noreuse-graph -onekernel -onekernel-graph; do
       kind=${pair#-inplace}
+      kind=${kind#-reuse}
       kind=${kind#-noreuse}
       kind=${kind#-onekernel}
       a=$out/triton-bicgstab$SUFFIX$kind

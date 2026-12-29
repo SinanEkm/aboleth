@@ -84,6 +84,6 @@ if [[ $STEPS == *" smoke "* ]]; then
   echo "=== smoke ($(date +%T))"
   nvidia-smi -L
   "$ROOT/.venv/bin/ctest" --test-dir "$BUILD_DIR" --output-on-failure \
-    --timeout 300 -L smoke || echo "smoke tests failed: exit $?"
+    --timeout 300 -L smoke
 fi
 echo "=== done ($(date +%T))"
