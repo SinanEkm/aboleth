@@ -45,8 +45,6 @@ import triton
 import triton.language as tl
 
 import aboleth.language as aboleth
-from aboleth.bootstrap import TorchDistributedBootstrap
-from aboleth.world import World
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "gin"))
 
@@ -57,37 +55,19 @@ from bicgstab_pipelined import (CHANNEL_A, CHANNEL_B, HALO_W, HALO_Z,  # noqa: E
 from cg_gin import SEND_BLOCK  # noqa: E402
 import cg_pipelined_aboleth  # noqa: E402
 from cg_pipelined_aboleth import (  # noqa: E402
-    ENDPOINTS, REDUCE, REUSE, RdmaReduction, endpoint_lanes,
-    halo_send_kernel, halo_wait_kernel, hierarchy_peers)
-
-
-@triton.jit
-def _send_values(endpoints, arena_table, arena, key, peer, vals, mask,
-                 STAGE, slot, flag, use, VALUES: tl.constexpr):
-    """Stage vals in this rank's arena at element STAGE, put VALUES of them
-    into `peer`'s arena at element `slot`, then signal `use` into its flag
-    `flag` (an element index of the arena as uint64)."""
-    lanes = tl.arange(0, 8)
-    source = arena + STAGE
-    tl.store(source + lanes, vals, mask=mask)
-    ep = aboleth.endpoint(endpoints, peer)
-    dst = aboleth.remote(arena_table, peer, tl.int64)
-    flags = aboleth.remote(arena_table, peer, tl.uint64)
-    src = aboleth.region(source.to(tl.pointer_type(tl.uint8), bitcast=True),
-                         key)
-    t = aboleth.put(ep, dst.at(slot), src, VALUES * 8)
-    s = aboleth.signal(ep, flags.at(flag), use, after=t)
-    aboleth.wait(s)
+    REUSE, close_exchange, connect_exchange, halo_send_kernel,
+    halo_wait_kernel, hierarchy_peers, setup_reduction)
 
 
 @triton.jit
 def reduce_all_kernel(endpoints, arena_table, arena, key, counters, value,
                       RANK: tl.constexpr, SIZE: tl.constexpr,
                       CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
-                      FLAGS: tl.constexpr, VALUES: tl.constexpr):
+                      FLAGS: tl.constexpr, VALUES: tl.constexpr,
+                      INLINE: tl.constexpr):
     """value[:VALUES] = the sums over ranks (any number of them): every rank
-    puts its values into slot RANK of every other, then sums the slots in
-    rank order, as bicgstab_pipelined.allreduce_all_kernel."""
+    posts its values into slot RANK of every other in parallel, waits for all
+    incoming slots, sums in rank order, then retires its sends."""
     use = tl.load(counters + CHANNEL) + 1
     tl.store(counters + CHANNEL, use)
     lanes = tl.arange(0, 8)
@@ -96,11 +76,30 @@ def reduce_all_kernel(endpoints, arena_table, arena, key, counters, value,
     slots = arena + SLOTS
     flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
     tl.store(slots + 8 * RANK + lanes, vals, mask=m)
+    stage_ptr = arena + SLOTS + 8 * (SIZE + RANK)
+    if not INLINE:
+        tl.store(stage_ptr + lanes, vals, mask=m)
+    bits = vals.to(tl.int64, bitcast=True)
+    v0 = tl.sum(tl.where(lanes == 0, bits, 0), axis=0)
+    v1 = tl.sum(tl.where(lanes == 1, bits, 0), axis=0)
+    tokens = ()
     for q in tl.static_range(SIZE):
         if q != RANK:
-            _send_values(endpoints, arena_table, arena, key, q, vals, m,
-                         SLOTS + 8 * (SIZE + RANK), SLOTS + 8 * RANK,
-                         FLAGS + RANK, use, VALUES)
+            ep = aboleth.endpoint(endpoints, q)
+            dst = aboleth.remote(arena_table, q, tl.int64)
+            rflags = aboleth.remote(arena_table, q, tl.uint64)
+            if INLINE:
+                if VALUES == 1:
+                    t = aboleth.put_inline(ep, dst.at(SLOTS + 8 * RANK), v0)
+                else:
+                    t = aboleth.put_inline(ep, dst.at(SLOTS + 8 * RANK),
+                                           v0, v1)
+            else:
+                src = aboleth.region(
+                    stage_ptr.to(tl.pointer_type(tl.uint8), bitcast=True), key)
+                t = aboleth.put(ep, dst.at(SLOTS + 8 * RANK), src, VALUES * 8)
+            s = aboleth.signal(ep, rflags.at(FLAGS + RANK), use, after=t)
+            tokens = tokens + (s,)
     for q in tl.static_range(SIZE):
         if q != RANK:
             aboleth.wait_signal(flags + q, use)
@@ -109,6 +108,8 @@ def reduce_all_kernel(endpoints, arena_table, arena, key, counters, value,
         total += tl.load(slots + 8 * q + lanes, mask=m, other=0.0,
                          volatile=True)
     tl.store(value + lanes, total, mask=m)
+    for i in tl.static_range(SIZE - 1):
+        aboleth.wait(tokens[i])
 
 
 @triton.jit
@@ -116,9 +117,10 @@ def reduce_butterfly_kernel(endpoints, arena_table, arena, key, counters,
                             value, RANK: tl.constexpr, SIZE: tl.constexpr,
                             CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
                             FLAGS: tl.constexpr, ROUNDS: tl.constexpr,
-                            VALUES: tl.constexpr):
+                            VALUES: tl.constexpr, INLINE: tl.constexpr):
     """Recursive doubling (a power of two of ranks): in round j, exchange
-    the running values with rank ^ 2**j (into slot and flag j) and add."""
+    the running values with rank ^ 2**j (into slot and flag j) and add.
+    Sender completions overlap the rounds."""
     use = tl.load(counters + CHANNEL) + 1
     tl.store(counters + CHANNEL, use)
     lanes = tl.arange(0, 8)
@@ -126,14 +128,34 @@ def reduce_butterfly_kernel(endpoints, arena_table, arena, key, counters,
     vals = tl.load(value + lanes, mask=m, other=0.0)
     slots = arena + SLOTS
     flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
+    tokens = ()
     for j in tl.static_range(ROUNDS):
-        _send_values(endpoints, arena_table, arena, key, RANK ^ (1 << j),
-                     vals, m, SLOTS + 8 * (SIZE + j), SLOTS + 8 * j,
-                     FLAGS + j, use, VALUES)
+        peer = RANK ^ (1 << j)
+        ep = aboleth.endpoint(endpoints, peer)
+        dst = aboleth.remote(arena_table, peer, tl.int64)
+        rflags = aboleth.remote(arena_table, peer, tl.uint64)
+        if INLINE:
+            bits = vals.to(tl.int64, bitcast=True)
+            v0 = tl.sum(tl.where(lanes == 0, bits, 0), axis=0)
+            if VALUES == 1:
+                t = aboleth.put_inline(ep, dst.at(SLOTS + 8 * j), v0)
+            else:
+                v1 = tl.sum(tl.where(lanes == 1, bits, 0), axis=0)
+                t = aboleth.put_inline(ep, dst.at(SLOTS + 8 * j), v0, v1)
+        else:
+            source = arena + SLOTS + 8 * (SIZE + j)
+            tl.store(source + lanes, vals, mask=m)
+            src = aboleth.region(
+                source.to(tl.pointer_type(tl.uint8), bitcast=True), key)
+            t = aboleth.put(ep, dst.at(SLOTS + 8 * j), src, VALUES * 8)
+        s = aboleth.signal(ep, rflags.at(FLAGS + j), use, after=t)
+        tokens = tokens + (s,)
         aboleth.wait_signal(flags + j, use)
         vals = vals + tl.load(slots + 8 * j + lanes, mask=m, other=0.0,
                               volatile=True)
     tl.store(value + lanes, vals, mask=m)
+    for j in tl.static_range(ROUNDS):
+        aboleth.wait(tokens[j])
 
 
 @triton.jit
@@ -141,7 +163,8 @@ def reduce_gather_kernel(endpoints, arena_table, arena, key, counters, value,
                          LEADER: tl.constexpr, LSA_RANK: tl.constexpr,
                          SIZE: tl.constexpr, CHANNEL: tl.constexpr,
                          SLOTS: tl.constexpr, FLAGS: tl.constexpr,
-                         LSA_SIZE: tl.constexpr, VALUES: tl.constexpr):
+                         LSA_SIZE: tl.constexpr, VALUES: tl.constexpr,
+                         INLINE: tl.constexpr):
     """Hierarchical reduction, step 1 (P2P): local ranks put their values
     into slot LSA_RANK of the node leader (local rank 0), which adds them in
     local-rank order to its own."""
@@ -150,9 +173,26 @@ def reduce_gather_kernel(endpoints, arena_table, arena, key, counters, value,
     m = lanes < VALUES
     vals = tl.load(value + lanes, mask=m, other=0.0)
     if LSA_RANK != 0:
-        _send_values(endpoints, arena_table, arena, key, LEADER, vals, m,
-                     SLOTS + 8 * (SIZE + LSA_RANK), SLOTS + 8 * LSA_RANK,
-                     FLAGS + LSA_RANK, use, VALUES)
+        ep = aboleth.endpoint(endpoints, LEADER)
+        dst = aboleth.remote(arena_table, LEADER, tl.int64)
+        rflags = aboleth.remote(arena_table, LEADER, tl.uint64)
+        if INLINE:
+            bits = vals.to(tl.int64, bitcast=True)
+            v0 = tl.sum(tl.where(lanes == 0, bits, 0), axis=0)
+            if VALUES == 1:
+                t = aboleth.put_inline(ep, dst.at(SLOTS + 8 * LSA_RANK), v0)
+            else:
+                v1 = tl.sum(tl.where(lanes == 1, bits, 0), axis=0)
+                t = aboleth.put_inline(ep, dst.at(SLOTS + 8 * LSA_RANK),
+                                       v0, v1)
+        else:
+            source = arena + SLOTS + 8 * (SIZE + LSA_RANK)
+            tl.store(source + lanes, vals, mask=m)
+            src = aboleth.region(
+                source.to(tl.pointer_type(tl.uint8), bitcast=True), key)
+            t = aboleth.put(ep, dst.at(SLOTS + 8 * LSA_RANK), src, VALUES * 8)
+        s = aboleth.signal(ep, rflags.at(FLAGS + LSA_RANK), use, after=t)
+        aboleth.wait(s)
     else:
         slots = arena + SLOTS
         flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
@@ -168,25 +208,48 @@ def reduce_leaders_kernel(endpoints, arena_table, arena, key, counters,
                           value, NODE: tl.constexpr, SIZE: tl.constexpr,
                           CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
                           FLAGS: tl.constexpr, LSA_SIZE: tl.constexpr,
-                          NODE_ROUNDS: tl.constexpr, VALUES: tl.constexpr):
+                          NODE_ROUNDS: tl.constexpr, VALUES: tl.constexpr,
+                          INLINE: tl.constexpr):
     """Step 2 (RDMA, leaders only): butterfly between the node leaders,
-    round j into slot and flag LSA_SIZE + j."""
+    round j into slot and flag LSA_SIZE + j. Sender completions overlap
+    rounds."""
     use = tl.load(counters + CHANNEL) + 1
     lanes = tl.arange(0, 8)
     m = lanes < VALUES
     vals = tl.load(value + lanes, mask=m, other=0.0)
     slots = arena + SLOTS
     flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
+    tokens = ()
     for j in tl.static_range(NODE_ROUNDS):
         partner = (NODE ^ (1 << j)) * LSA_SIZE
-        _send_values(endpoints, arena_table, arena, key, partner, vals, m,
-                     SLOTS + 8 * (SIZE + LSA_SIZE + j),
-                     SLOTS + 8 * (LSA_SIZE + j), FLAGS + LSA_SIZE + j, use,
-                     VALUES)
+        ep = aboleth.endpoint(endpoints, partner)
+        dst = aboleth.remote(arena_table, partner, tl.int64)
+        rflags = aboleth.remote(arena_table, partner, tl.uint64)
+        if INLINE:
+            bits = vals.to(tl.int64, bitcast=True)
+            v0 = tl.sum(tl.where(lanes == 0, bits, 0), axis=0)
+            if VALUES == 1:
+                t = aboleth.put_inline(
+                    ep, dst.at(SLOTS + 8 * (LSA_SIZE + j)), v0)
+            else:
+                v1 = tl.sum(tl.where(lanes == 1, bits, 0), axis=0)
+                t = aboleth.put_inline(
+                    ep, dst.at(SLOTS + 8 * (LSA_SIZE + j)), v0, v1)
+        else:
+            source = arena + SLOTS + 8 * (SIZE + LSA_SIZE + j)
+            tl.store(source + lanes, vals, mask=m)
+            src = aboleth.region(
+                source.to(tl.pointer_type(tl.uint8), bitcast=True), key)
+            t = aboleth.put(
+                ep, dst.at(SLOTS + 8 * (LSA_SIZE + j)), src, VALUES * 8)
+        s = aboleth.signal(ep, rflags.at(FLAGS + LSA_SIZE + j), use, after=t)
+        tokens = tokens + (s,)
         aboleth.wait_signal(flags + LSA_SIZE + j, use)
         vals = vals + tl.load(slots + 8 * (LSA_SIZE + j) + lanes, mask=m,
                               other=0.0, volatile=True)
     tl.store(value + lanes, vals, mask=m)
+    for j in tl.static_range(NODE_ROUNDS):
+        aboleth.wait(tokens[j])
 
 
 @triton.jit
@@ -195,18 +258,40 @@ def reduce_broadcast_kernel(endpoints, arena_table, arena, key, counters,
                             LSA_RANK: tl.constexpr, SIZE: tl.constexpr,
                             CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
                             FLAGS: tl.constexpr, LSA_SIZE: tl.constexpr,
-                            VALUES: tl.constexpr):
-    """Step 3 (P2P): the leader puts the sums into slot 0 of every local
-    rank, which waits for them; then every rank counts the use."""
+                            VALUES: tl.constexpr, INLINE: tl.constexpr):
+    """Step 3 (P2P): the leader posts the sums into slot 0 of every local
+    rank in parallel and waits for all completions; local ranks wait for
+    their slot; then every rank counts the use."""
     use = tl.load(counters + CHANNEL) + 1
     lanes = tl.arange(0, 8)
     m = lanes < VALUES
     if LSA_RANK == 0:
         vals = tl.load(value + lanes, mask=m, other=0.0)
+        stage_ptr = arena + SLOTS + 8 * SIZE
+        if not INLINE:
+            tl.store(stage_ptr + lanes, vals, mask=m)
+        bits = vals.to(tl.int64, bitcast=True)
+        v0 = tl.sum(tl.where(lanes == 0, bits, 0), axis=0)
+        v1 = tl.sum(tl.where(lanes == 1, bits, 0), axis=0)
+        tokens = ()
         for local in tl.static_range(1, LSA_SIZE):
-            _send_values(endpoints, arena_table, arena, key, LEADER + local,
-                         vals, m, SLOTS + 8 * SIZE, SLOTS, FLAGS, use,
-                         VALUES)
+            peer = LEADER + local
+            ep = aboleth.endpoint(endpoints, peer)
+            dst = aboleth.remote(arena_table, peer, tl.int64)
+            rflags = aboleth.remote(arena_table, peer, tl.uint64)
+            if INLINE:
+                if VALUES == 1:
+                    t = aboleth.put_inline(ep, dst.at(SLOTS), v0)
+                else:
+                    t = aboleth.put_inline(ep, dst.at(SLOTS), v0, v1)
+            else:
+                src = aboleth.region(
+                    stage_ptr.to(tl.pointer_type(tl.uint8), bitcast=True), key)
+                t = aboleth.put(ep, dst.at(SLOTS), src, VALUES * 8)
+            s = aboleth.signal(ep, rflags.at(FLAGS), use, after=t)
+            tokens = tokens + (s,)
+        for i in tl.static_range(LSA_SIZE - 1):
+            aboleth.wait(tokens[i])
     else:
         flags = arena.to(tl.pointer_type(tl.uint64), bitcast=True) + FLAGS
         aboleth.wait_signal(flags, use)
@@ -221,22 +306,23 @@ def reduce_hier_kernel(endpoints, arena_table, arena, key, counters, value,
                        NODE: tl.constexpr, SIZE: tl.constexpr,
                        CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
                        FLAGS: tl.constexpr, LSA_SIZE: tl.constexpr,
-                       NODE_ROUNDS: tl.constexpr, VALUES: tl.constexpr):
+                       NODE_ROUNDS: tl.constexpr, VALUES: tl.constexpr,
+                       INLINE: tl.constexpr):
     """The hierarchical reduction's three steps (gather, node leaders,
     broadcast) in one kernel, in the same order, so the sums are the same
     bits; for one backend (cg_pipelined_aboleth.RdmaReduction)."""
     reduce_gather_kernel(endpoints, arena_table, arena, key, counters, value,
                          LEADER, LSA_RANK, SIZE, CHANNEL, SLOTS, FLAGS,
-                         LSA_SIZE, VALUES)
+                         LSA_SIZE, VALUES, INLINE)
     tl.debug_barrier()
     if LSA_RANK == 0:
         reduce_leaders_kernel(endpoints, arena_table, arena, key, counters,
                               value, NODE, SIZE, CHANNEL, SLOTS, FLAGS,
-                              LSA_SIZE, NODE_ROUNDS, VALUES)
+                              LSA_SIZE, NODE_ROUNDS, VALUES, INLINE)
         tl.debug_barrier()
     reduce_broadcast_kernel(endpoints, arena_table, arena, key, counters,
                             value, LEADER, LSA_RANK, SIZE, CHANNEL, SLOTS,
-                            FLAGS, LSA_SIZE, VALUES)
+                            FLAGS, LSA_SIZE, VALUES, INLINE)
 
 
 class Exchange:
@@ -285,39 +371,7 @@ class Exchange:
             arena[o + part.interior:o + part.owned + part.ghosts]
             for o in self.region)
 
-        # An Aboleth World needs two ranks; one rank communicates nothing.
-        self.world = self.table = None
-        transport_of = {}
-        if size > 1:
-            local = device.index if device.index is not None else 0
-            self.world = World(
-                rank, size, device=local,
-                bootstrap=TorchDistributedBootstrap(dist.group.WORLD))
-            self.world.connect_all(
-                transport=os.environ.get("ABOLETH_CG_TRANSPORT", "auto"),
-                endpoints_per_peer=ENDPOINTS)
-            registration = self.world.register(arena)
-            self.table = self.world.exchange_regions(
-                {"arena": self.world.region("arena", registration, arena)},
-                tag="bicgstab-pipelined")
-            self.key = self.table.local("arena").lkey
-            self.endpoints, self.halo_endpoints = endpoint_lanes(
-                self.table.endpoint_handles, size)
-            self.arena_table = self.table.regions("arena")
-            transport_of = dict(self.world.transport_geography)
-        self.partitions = {}  # transport -> peers
-        for peer, transport in sorted(transport_of.items()):
-            if peer != rank:
-                self.partitions.setdefault(transport, []).append(peer)
-        summary = [None] * size
-        dist.all_gather_object(summary, {t: len(p) for t, p in
-                                         self.partitions.items()})
-        if rank == 0 and size > 1:
-            print("aboleth peers per transport, by rank: " + "; ".join(
-                f"{q}: " + ", ".join(f"{n} {t}" for t, n in sorted(m.items()))
-                for q, m in enumerate(summary)), file=sys.stderr, flush=True)
-        # Kernels with no endpoint (the halo wait) compile in any partition.
-        self.any_peers = next(iter(self.partitions.values()), None)
+        transport_of = connect_exchange(self, device, "bicgstab-pipelined")
 
         # Halo tables, one per transport and vector: where this rank's block
         # goes in each neighbour's z and w ghosts.
@@ -348,20 +402,8 @@ class Exchange:
             device=device)
         self.send_index = torch.from_numpy(h.send_index).to(device)
 
-        self.hier = self._hierarchical_layout(transport_of)
-        self.rounds = None
-        if self.hier is None and size > 1 and len(self.partitions) > 1:
-            raise NotImplementedError(
-                "a mixed-transport world needs uniform P2P nodes, a power "
-                "of two of them, for the hierarchical reduction")
-        if self.hier is None and size & (size - 1) == 0:
-            self.rounds = size.bit_length() - 1
-        # One-launch reduction over a second, all-RDMA World.
-        self.rdma_reduce = None
-        if REDUCE == "rdma" and self.hier is not None:
-            self.rdma_reduce = RdmaReduction(rank, size, device,
-                                             LANES * 2 * size,
-                                             "bicgstab-reduce")
+        setup_reduction(self, transport_of, device, LANES * 2 * size,
+                        "bicgstab-reduce")
         self.counters = torch.zeros(5, dtype=torch.int64, device=device)
         # Separate streams for the halo and the reduction, so neither
         # queues behind the other.
@@ -373,15 +415,13 @@ class Exchange:
     _hierarchical_layout = cg_pipelined_aboleth.Exchange._hierarchical_layout
 
     def close(self):
-        if self.rdma_reduce is not None:
-            self.rdma_reduce.close()
-        if self.world is not None:
-            cg_pipelined_aboleth.drain(self)
-            self.table.close()
-            self.world.close()
+        close_exchange(self)
 
     def _compiled(self, peers):
         return self.world.compilation(peers=peers)
+
+    def _inline_for(self, peers, values: int) -> bool:
+        return values <= 2 and self.transport_of[peers[0]] != "proxy"
 
     def halo_send(self, which: int):
         """Send the border of z (which = 0) or w (1) into the neighbours'
@@ -422,12 +462,15 @@ class Exchange:
         args = (self.endpoints, self.arena_table, self.arena, self.key,
                 self.counters, value)
         if self.hier is None:
+            inline = self._inline_for(self.any_peers, values)
             with self._compiled(self.any_peers):
                 if self.rounds is not None:
                     reduce_butterfly_kernel[(1,)](
-                        *args, RANK=self.rank, ROUNDS=self.rounds, **common)
+                        *args, RANK=self.rank, ROUNDS=self.rounds,
+                        INLINE=inline, **common)
                 else:
-                    reduce_all_kernel[(1,)](*args, RANK=self.rank, **common)
+                    reduce_all_kernel[(1,)](
+                        *args, RANK=self.rank, INLINE=inline, **common)
             return value
         node, lsa_rank, lsa, node_rounds = self.hier
         leader, local_peers, node_peers = hierarchy_peers(self.rank,
@@ -440,21 +483,24 @@ class Exchange:
                     self.counters, value, LEADER=leader, LSA_RANK=lsa_rank,
                     NODE=node, LSA_SIZE=lsa, NODE_ROUNDS=node_rounds,
                     SIZE=self.size, CHANNEL=channel, SLOTS=r.slots[channel],
-                    FLAGS=r.flags[channel], VALUES=values, num_warps=1)
+                    FLAGS=r.flags[channel], VALUES=values,
+                    INLINE=values <= 2, num_warps=1)
             return value
+        local_inline = self._inline_for(local_peers, values)
         with self._compiled(local_peers):
             reduce_gather_kernel[(1,)](
                 *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,
-                **common)
+                INLINE=local_inline, **common)
         if lsa_rank == 0:
+            node_inline = self._inline_for(node_peers, values)
             with self._compiled(node_peers):
                 reduce_leaders_kernel[(1,)](
                     *args, NODE=node, LSA_SIZE=lsa, NODE_ROUNDS=node_rounds,
-                    **common)
+                    INLINE=node_inline, **common)
         with self._compiled(local_peers):
             reduce_broadcast_kernel[(1,)](
                 *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,
-                **common)
+                INLINE=local_inline, **common)
         return value
 
 
