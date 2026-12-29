@@ -405,12 +405,27 @@ def main(argv=None, solve=solve, warmup=None,
     torch.cuda.set_device(local)
     device = torch.device("cuda", local)
     dist.init_process_group("nccl", device_id=device)
+    failed = None
     try:
         return _run_main(args, rank, world, device, solve, warmup, solver)
+    except BaseException as exc:
+        failed = exc
+        raise
     finally:
         if cleanup is not None:
-            cleanup()
-        dist.destroy_process_group()
+            try:
+                cleanup()
+            except Exception as cleanup_error:
+                if failed is None:
+                    raise
+                failed.add_note(f"cleanup also failed: {cleanup_error}")
+        try:
+            dist.destroy_process_group()
+        except Exception as cleanup_error:
+            if failed is None:
+                raise
+            failed.add_note(
+                f"destroy_process_group also failed: {cleanup_error}")
 
 
 def _run_main(args, rank, world, device, solve, warmup, solver) -> int:
@@ -426,22 +441,31 @@ def _run_main(args, rank, world, device, solve, warmup, solver) -> int:
         f"in {time.perf_counter() - start:.1f}s")
 
     shared = None
-    if args.spmv_configs and os.path.exists(args.spmv_configs):
-        with open(args.spmv_configs) as f:
-            shared = json.load(f)
-        if len(shared) != world:
-            raise SystemExit(f"{args.spmv_configs} holds {len(shared)} "
-                             f"ranks' configurations, not {world}")
-        args.spmv_inner = cg.parse_spmv_config(shared[rank][0])
-        if shared[rank][1] != "None":
-            args.spmv_outer = cg.parse_spmv_config(shared[rank][1])
+    if args.spmv_configs:
+        box = [None]
+        if rank == 0 and os.path.exists(args.spmv_configs):
+            with open(args.spmv_configs) as f:
+                box[0] = json.load(f)
+        dist.broadcast_object_list(box, src=0)
+        shared = box[0]
+        if shared is not None:
+            if len(shared) != world:
+                raise SystemExit(f"{args.spmv_configs} holds {len(shared)} "
+                                 f"ranks' configurations, not {world}")
+            args.spmv_inner = cg.parse_spmv_config(shared[rank][0])
+            if shared[rank][1] != "None":
+                args.spmv_outer = cg.parse_spmv_config(shared[rank][1])
     inner, outer = configure(args, part)
     spmv = Spmv(part, inner, outer)
     configs = [None] * world
     dist.all_gather_object(configs, f"{inner} {outer}")
     if args.spmv_configs and shared is None and rank == 0:
-        with open(args.spmv_configs, "w") as f:
+        cfg_path = pathlib.Path(args.spmv_configs)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w") as f:
             json.dump([c.split() for c in configs], f)
+        os.replace(tmp, cfg_path)
     for r, c in enumerate(configs):
         say(f"rank {r}: spmv inner/outer {c}")
 
@@ -466,43 +490,45 @@ def _run_main(args, rank, world, device, solve, warmup, solver) -> int:
     nnz = int(allreduce(torch.tensor([part.inner.nnz + part.outer.nnz],
                                      device=device)).item())
     global_x = gather(part, x)
-    if rank:
-        return 0
-
-    acg_difference = math.nan
-    if args.acg_x:
-        xa = cached_vector(pathlib.Path(args.acg_x).expanduser())
-        acg_difference = float(np.linalg.norm(global_x - xa)
-                               / np.linalg.norm(xa))
-    exact = args.exact_ones and args.b != "ones"
-    converged = args.tol == 0 or r0 == 0.0 or rn < args.tol * r0
-    result = Result(
-        solver=solver,
-        matrix=part.inner.name.rsplit(".", 2)[0], ranks=world, rows=part.rows,
-        nnz=nnz,
-        iterations=executed,
-        converged=converged,
-        relative_residual=relative,
-        true_relative_residual=residual / norm_b if norm_b > 0.0 else 0.0,
-        error_inf=error_inf if exact else math.nan,
-        error_2=error_2 / math.sqrt(part.rows) if exact else math.nan,
-        seconds=seconds, seconds_per_iteration=seconds / max(1, executed),
-        spmv_configs=configs, halo_bytes=halo_bytes,
-        acg_x_difference=acg_difference)
-    say(f"ranks={world} iterations={executed} converged={result.converged} "
-        f"residual={relative:.3e} "
-        f"true_residual={result.true_relative_residual:.3e} "
-        f"error_2={result.error_2:.4e} error_inf={result.error_inf:.3e} "
-        f"time={seconds:.3f}s "
-        f"per_iteration={1e6 * result.seconds_per_iteration:.1f}us "
-        f"x_vs_acg={acg_difference:.2e}")
-    if args.out:
-        args.out.mkdir(parents=True, exist_ok=True)
-        with open(args.out / "result.json", "w") as f:
-            json.dump(asdict(result), f, indent=2)
-        np.save(args.out / "history.npy", history.numpy())
-        np.save(args.out / "x.npy", global_x)
-    return 0 if result.converged else 2
+    status = 0
+    if rank == 0:
+        acg_difference = math.nan
+        if args.acg_x:
+            xa = cached_vector(pathlib.Path(args.acg_x).expanduser())
+            acg_difference = float(np.linalg.norm(global_x - xa)
+                                   / np.linalg.norm(xa))
+        exact = args.exact_ones and args.b != "ones"
+        converged = args.tol == 0 or r0 == 0.0 or rn < args.tol * r0
+        result = Result(
+            solver=solver,
+            matrix=part.inner.name.rsplit(".", 2)[0], ranks=world,
+            rows=part.rows,
+            nnz=nnz,
+            iterations=executed,
+            converged=converged,
+            relative_residual=relative,
+            true_relative_residual=residual / norm_b if norm_b > 0.0 else 0.0,
+            error_inf=error_inf if exact else math.nan,
+            error_2=error_2 / math.sqrt(part.rows) if exact else math.nan,
+            seconds=seconds, seconds_per_iteration=seconds / max(1, executed),
+            spmv_configs=configs, halo_bytes=halo_bytes,
+            acg_x_difference=acg_difference)
+        say(f"ranks={world} iterations={executed} converged={result.converged} "
+            f"residual={relative:.3e} "
+            f"true_residual={result.true_relative_residual:.3e} "
+            f"error_2={result.error_2:.4e} error_inf={result.error_inf:.3e} "
+            f"time={seconds:.3f}s "
+            f"per_iteration={1e6 * result.seconds_per_iteration:.1f}us "
+            f"x_vs_acg={acg_difference:.2e}")
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+            with open(args.out / "result.json", "w") as f:
+                json.dump(asdict(result), f, indent=2)
+            np.save(args.out / "history.npy", history.numpy())
+            np.save(args.out / "x.npy", global_x)
+        status = 0 if result.converged else 2
+    dist.barrier()
+    return status
 
 
 if __name__ == "__main__":
