@@ -81,6 +81,58 @@ class PartitionTest(unittest.TestCase):
                                  (a.val, b.val)):
                         self.assertTrue(np.array_equal(x.numpy(), y.numpy()))
 
+    def test_read_mtxbin32(self):
+        import pathlib
+        import torch
+
+        def write_pair(directory, name, header, rows, cols, r, c, v):
+            mb = directory / f"{name}.mtxbin32"
+            mt = directory / f"{name}.mtx"
+            with open(mb, "wb") as f:
+                f.write((header + "\n").encode())
+                f.write(f"{rows} {cols} {len(r)}\n".encode())
+                np.asarray(r, dtype=np.int32).tofile(f)
+                np.asarray(c, dtype=np.int32).tofile(f)
+                np.asarray(v, dtype=np.float64).tofile(f)
+            with open(mt, "w") as f:
+                f.write(header + "\n")
+                f.write(f"{rows} {cols} {len(r)}\n")
+                for ri, ci, vi in zip(r, c, v):
+                    f.write(f"{ri} {ci} {vi:.17g}\n")
+            return mb, mt
+
+        cases = [
+            ("upper_sym", "%%MatrixMarket matrix coordinate real symmetric",
+             4, 4, [1, 1, 2, 2, 3, 4], [1, 3, 2, 4, 3, 4],
+             [10.0, 1.5, 20.0, -2.5, 30.0, 40.0]),
+            ("lower_sym", "%%MatrixMarket matrix coordinate real symmetric",
+             4, 4, [1, 2, 3, 3, 4, 4], [1, 2, 1, 3, 2, 4],
+             [10.0, 20.0, 1.5, 30.0, -2.5, 40.0]),
+            ("diag_sym", "%%MatrixMarket matrix coordinate real symmetric",
+             3, 3, [1, 2, 3], [1, 2, 3], [1.0, 2.0, 3.0]),
+            ("mixed_tri", "%%MatrixMarket matrix coordinate real symmetric",
+             3, 3, [1, 1, 2, 3], [1, 2, 2, 1], [1.0, 2.0, 3.0, 4.0]),
+            ("dup_gen", "%%MatrixMarket matrix coordinate real general",
+             3, 3, [1, 1, 2], [2, 2, 3], [1.5, 2.5, 3.0]),
+            ("general", "%%MatrixMarket matrix coordinate real general",
+             3, 4, [1, 1, 3], [2, 4, 1], [1.0, 2.0, 3.0]),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            for name, hdr, rows, cols, r, c, v in cases:
+                with self.subTest(case=name):
+                    mb, mt = write_pair(d, name, hdr, rows, cols, r, c, v)
+                    a = matrices.load(str(mb), device="cpu")
+                    b = matrices.load(str(mt), device="cpu")
+                    self.assertTrue(torch.equal(a.row_ptr, b.row_ptr))
+                    self.assertTrue(torch.equal(a.col, b.col))
+                    self.assertTrue(torch.equal(a.val, b.val))
+            bad, _ = write_pair(
+                d, "bad", "%%MatrixMarket vector coordinate real general",
+                2, 2, [1], [1], [1.0])
+            with self.assertRaises(ValueError):
+                matrices.read_mtxbin32(bad, device="cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

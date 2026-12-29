@@ -152,6 +152,7 @@ def read_mtxbin32(path: str | pathlib.Path, device="cuda") -> CsrMatrix:
             line = f.readline().decode()
         offset = f.tell()
     if (len(header) != 5 or header[0] != "%%MatrixMarket"
+            or header[1].lower() != "matrix"
             or header[2].lower() != "coordinate"
             or header[3].lower() != "real"
             or header[4].lower() not in ("general", "symmetric")):
