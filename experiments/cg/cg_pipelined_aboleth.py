@@ -92,6 +92,61 @@ REUSE = int(os.environ.get("ABOLETH_CG_REUSE", "1"))
 ENDPOINTS = 3 if REUSE > 1 else 1
 
 
+# ABOLETH_CG_REDUCE=rdma: in a mixed world, run the hierarchical reduction as
+# one kernel over a second World that reaches every peer, same-node ones too,
+# over RDMA (RdmaReduction); default "split", one launch per transport.
+REDUCE = os.environ.get("ABOLETH_CG_REDUCE", "split")
+# Testing only: treat groups of this many consecutive ranks as nodes, so the
+# hierarchical reduction runs on one machine.
+FAKE_LSA = int(os.environ.get("ABOLETH_CG_FAKE_LSA", "0"))
+
+
+class RdmaReduction:
+    """A second World whose every peer is connected over RDMA, with its own
+    arena for the reduction slots and flags:
+      [channel A slots][channel B slots]   (slot_elements each, float64)
+      [flags (uint64): A, B — size each]
+    Its kernels compile for one backend, so the whole reduction is one
+    launch."""
+
+    def __init__(self, rank, size, device, slot_elements, tag):
+        self.slots = {CHANNEL_A: 0, CHANNEL_B: slot_elements}
+        flags = 2 * slot_elements
+        self.flags = {CHANNEL_A: flags, CHANNEL_B: flags + size}
+        self.arena = torch.zeros(flags + 2 * size, dtype=torch.float64,
+                                 device=device)
+        local = device.index if device.index is not None else 0
+        self.world = World(
+            rank, size, device=local,
+            bootstrap=TorchDistributedBootstrap(dist.group.WORLD))
+        self.world.connect_all(transport="rdma")
+        registration = self.world.register(self.arena)
+        self.table = self.world.exchange_regions(
+            {"reduce": self.world.region("reduce", registration,
+                                         self.arena)},
+            tag=tag)
+        self.key = self.table.local("reduce").lkey
+        self.endpoints = self.table.endpoint_handles
+        self.arena_table = self.table.regions("reduce")
+
+    def compiled(self, peers):
+        return self.world.compilation(peers=peers)
+
+    def close(self):
+        self.table.close()
+        self.world.close()
+
+
+def hierarchy_peers(rank, hier):
+    """(leader, local peers, node-leader peers) of the hierarchical
+    reduction for `rank`."""
+    node, lsa_rank, lsa, node_rounds = hier
+    leader = node * lsa
+    local_peers = [p for p in range(leader, leader + lsa) if p != rank]
+    node_peers = [(node ^ (1 << j)) * lsa for j in range(node_rounds)]
+    return leader, local_peers, node_peers
+
+
 def endpoint_lanes(handles, size):
     """The [size x ENDPOINTS] endpoint table as ENDPOINTS tables indexed by
     peer: (the reductions', halo slot 0's, halo slot 1's)."""
@@ -274,6 +329,30 @@ def allreduce2_leaders_kernel(endpoints, arena_table, arena, counters, value,
 
 
 @triton.jit
+def allreduce2_hier_kernel(endpoints, arena_table, arena, counters, value,
+                           LEADER: tl.constexpr, LSA_RANK: tl.constexpr,
+                           NODE: tl.constexpr, CHANNEL: tl.constexpr,
+                           SLOTS: tl.constexpr, FLAGS: tl.constexpr,
+                           LSA_SIZE: tl.constexpr,
+                           NODE_ROUNDS: tl.constexpr):
+    """The hierarchical allreduce's three steps (gather, node leaders,
+    broadcast) in one kernel, in the same order, so the sums are the same
+    bits; for one backend (RdmaReduction)."""
+    allreduce2_gather_kernel(endpoints, arena_table, arena, counters, value,
+                             LEADER, LSA_RANK, CHANNEL, SLOTS, FLAGS,
+                             LSA_SIZE)
+    tl.debug_barrier()
+    if LSA_RANK == 0:
+        allreduce2_leaders_kernel(endpoints, arena_table, arena, counters,
+                                  value, NODE, CHANNEL, SLOTS, FLAGS,
+                                  LSA_SIZE, NODE_ROUNDS)
+        tl.debug_barrier()
+    allreduce2_broadcast_kernel(endpoints, arena_table, arena, counters,
+                                value, LEADER, LSA_RANK, CHANNEL, SLOTS,
+                                FLAGS, LSA_SIZE)
+
+
+@triton.jit
 def allreduce2_broadcast_kernel(endpoints, arena_table, arena, counters,
                                 value, LEADER: tl.constexpr,
                                 LSA_RANK: tl.constexpr,
@@ -410,6 +489,11 @@ class Exchange:
                 "of two of them, for the hierarchical allreduce")
         if self.hier is None and size & (size - 1) == 0:
             self.rounds = size.bit_length() - 1
+        # One-launch reduction over a second, all-RDMA World.
+        self.rdma_reduce = None
+        if REDUCE == "rdma" and self.hier is not None:
+            self.rdma_reduce = RdmaReduction(rank, size, device,
+                                             VALUES * size, "cg-reduce")
         self.counters = torch.zeros(3, dtype=torch.int64, device=device)
         # Separate streams for the halo and the reduction, so neither
         # queues behind the other.
@@ -428,12 +512,15 @@ class Exchange:
             return None
         local = sorted([rank] + [p for p, t in transport_of.items()
                                  if t == "p2p" and p != rank])
+        if FAKE_LSA:
+            base = (rank // FAKE_LSA) * FAKE_LSA
+            local = list(range(base, min(size, base + FAKE_LSA)))
         lsa = len(local)
         base = (rank // lsa) * lsa
         ok = (lsa > 1 and size > lsa and size % lsa == 0
               and local == list(range(base, base + lsa))
-              and len({t for p, t in transport_of.items()
-                       if p not in local}) == 1)
+              and (FAKE_LSA > 0 or len({t for p, t in transport_of.items()
+                                         if p not in local}) == 1))
         nodes = size // lsa if lsa else 0
         ok = ok and nodes & (nodes - 1) == 0
         everyone = [None] * size
@@ -448,6 +535,8 @@ class Exchange:
         drain(self)
 
     def close(self):
+        if self.rdma_reduce is not None:
+            self.rdma_reduce.close()
         if self.world is not None:
             self.drain()
             self.table.close()
@@ -507,10 +596,18 @@ class Exchange:
                         *args, RANK=self.rank, SIZE=self.size, **common)
             return value
         node, lsa_rank, lsa, node_rounds = self.hier
-        leader = node * lsa
-        local_peers = [p for p in range(leader, leader + lsa)
-                       if p != self.rank]
-        node_peers = [(node ^ (1 << j)) * lsa for j in range(node_rounds)]
+        leader, local_peers, node_peers = hierarchy_peers(self.rank,
+                                                          self.hier)
+        r = self.rdma_reduce
+        if r is not None:
+            with r.compiled(local_peers + node_peers):
+                allreduce2_hier_kernel[(1,)](
+                    r.endpoints, r.arena_table, r.arena, self.counters,
+                    value, LEADER=leader, LSA_RANK=lsa_rank, NODE=node,
+                    LSA_SIZE=lsa, NODE_ROUNDS=node_rounds, CHANNEL=channel,
+                    SLOTS=r.slots[channel], FLAGS=r.flags[channel],
+                    num_warps=1)
+            return value
         with self._compiled(local_peers):
             allreduce2_gather_kernel[(1,)](
                 *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,

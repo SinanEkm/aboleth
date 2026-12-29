@@ -57,7 +57,8 @@ from bicgstab_pipelined import (CHANNEL_A, CHANNEL_B, HALO_W, HALO_Z,  # noqa: E
 from cg_gin import SEND_BLOCK  # noqa: E402
 import cg_pipelined_aboleth  # noqa: E402
 from cg_pipelined_aboleth import (  # noqa: E402
-    ENDPOINTS, REUSE, endpoint_lanes, halo_send_kernel, halo_wait_kernel)
+    ENDPOINTS, REDUCE, REUSE, RdmaReduction, endpoint_lanes,
+    halo_send_kernel, halo_wait_kernel, hierarchy_peers)
 
 
 @triton.jit
@@ -214,6 +215,30 @@ def reduce_broadcast_kernel(endpoints, arena_table, arena, key, counters,
     tl.store(counters + CHANNEL, use)
 
 
+@triton.jit
+def reduce_hier_kernel(endpoints, arena_table, arena, key, counters, value,
+                       LEADER: tl.constexpr, LSA_RANK: tl.constexpr,
+                       NODE: tl.constexpr, SIZE: tl.constexpr,
+                       CHANNEL: tl.constexpr, SLOTS: tl.constexpr,
+                       FLAGS: tl.constexpr, LSA_SIZE: tl.constexpr,
+                       NODE_ROUNDS: tl.constexpr, VALUES: tl.constexpr):
+    """The hierarchical reduction's three steps (gather, node leaders,
+    broadcast) in one kernel, in the same order, so the sums are the same
+    bits; for one backend (cg_pipelined_aboleth.RdmaReduction)."""
+    reduce_gather_kernel(endpoints, arena_table, arena, key, counters, value,
+                         LEADER, LSA_RANK, SIZE, CHANNEL, SLOTS, FLAGS,
+                         LSA_SIZE, VALUES)
+    tl.debug_barrier()
+    if LSA_RANK == 0:
+        reduce_leaders_kernel(endpoints, arena_table, arena, key, counters,
+                              value, NODE, SIZE, CHANNEL, SLOTS, FLAGS,
+                              LSA_SIZE, NODE_ROUNDS, VALUES)
+        tl.debug_barrier()
+    reduce_broadcast_kernel(endpoints, arena_table, arena, key, counters,
+                            value, LEADER, LSA_RANK, SIZE, CHANNEL, SLOTS,
+                            FLAGS, LSA_SIZE, VALUES)
+
+
 class Exchange:
     """One registered arena per rank, the Aboleth World connecting the
     ranks, and the halo tables, for pipelined BiCGStab; the interface of
@@ -331,6 +356,12 @@ class Exchange:
                 "of two of them, for the hierarchical reduction")
         if self.hier is None and size & (size - 1) == 0:
             self.rounds = size.bit_length() - 1
+        # One-launch reduction over a second, all-RDMA World.
+        self.rdma_reduce = None
+        if REDUCE == "rdma" and self.hier is not None:
+            self.rdma_reduce = RdmaReduction(rank, size, device,
+                                             LANES * 2 * size,
+                                             "bicgstab-reduce")
         self.counters = torch.zeros(5, dtype=torch.int64, device=device)
         # Separate streams for the halo and the reduction, so neither
         # queues behind the other.
@@ -342,6 +373,8 @@ class Exchange:
     _hierarchical_layout = cg_pipelined_aboleth.Exchange._hierarchical_layout
 
     def close(self):
+        if self.rdma_reduce is not None:
+            self.rdma_reduce.close()
         if self.world is not None:
             cg_pipelined_aboleth.drain(self)
             self.table.close()
@@ -397,10 +430,18 @@ class Exchange:
                     reduce_all_kernel[(1,)](*args, RANK=self.rank, **common)
             return value
         node, lsa_rank, lsa, node_rounds = self.hier
-        leader = node * lsa
-        local_peers = [p for p in range(leader, leader + lsa)
-                       if p != self.rank]
-        node_peers = [(node ^ (1 << j)) * lsa for j in range(node_rounds)]
+        leader, local_peers, node_peers = hierarchy_peers(self.rank,
+                                                          self.hier)
+        r = self.rdma_reduce
+        if r is not None:
+            with r.compiled(local_peers + node_peers):
+                reduce_hier_kernel[(1,)](
+                    r.endpoints, r.arena_table, r.arena, r.key,
+                    self.counters, value, LEADER=leader, LSA_RANK=lsa_rank,
+                    NODE=node, LSA_SIZE=lsa, NODE_ROUNDS=node_rounds,
+                    SIZE=self.size, CHANNEL=channel, SLOTS=r.slots[channel],
+                    FLAGS=r.flags[channel], VALUES=values, num_warps=1)
+            return value
         with self._compiled(local_peers):
             reduce_gather_kernel[(1,)](
                 *args, LEADER=leader, LSA_RANK=lsa_rank, LSA_SIZE=lsa,
