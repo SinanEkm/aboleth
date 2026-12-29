@@ -39,14 +39,17 @@ N = 1024  # doubles per slot: 8 KB
 @triton.jit(do_not_specialize=["epoch"])
 def put_values(endpoints, send_ptr, send_key, slot_table, flag_table, peers,
                epoch, RANK: tl.constexpr, N: tl.constexpr):
-    """Program i sends to peers[i]: fill the send area (every program writes
-    the same values), put it into this rank's slot there, signal epoch."""
-    peer = tl.load(peers + tl.program_id(0))
+    """Program i sends to peers[i]: fill its own send slice (disjoint across
+    programs, no cross-CTA race), put it into this rank's slot there, signal
+    epoch."""
+    pid = tl.program_id(0)
+    peer = tl.load(peers + pid)
     offs = tl.arange(0, N)
     vals = RANK * 1e6 + epoch * 1e3 + offs.to(tl.float64)
-    tl.store(send_ptr + offs, vals)
+    local_send = send_ptr + pid * N
+    tl.store(local_send + offs, vals)
     ep = aboleth.endpoint(endpoints, peer)
-    send = aboleth.region(send_ptr.to(tl.pointer_type(tl.uint8)), send_key)
+    send = aboleth.region(local_send.to(tl.pointer_type(tl.uint8)), send_key)
     slots = aboleth.remote(slot_table, peer)
     flags = aboleth.remote(flag_table, peer, tl.uint64)
     t = aboleth.put(ep, slots.at(RANK * N * 8), send, N * 8)
@@ -66,6 +69,8 @@ def main():
                              "rdma or proxy")
     parser.add_argument("--rounds", type=int, default=1000)
     args = parser.parse_args()
+    if args.rounds < 1:
+        raise SystemExit("--rounds must be >= 1")
 
     local = int(os.environ.get("LOCAL_RANK", 0))
     torch.cuda.set_device(local)
@@ -76,12 +81,15 @@ def main():
     world = World(rank, size, device=local,
                   bootstrap=TorchDistributedBootstrap(dist.group.WORLD))
     world.connect_all(transport=args.transport)
-    arena = torch.zeros((1 + size) * N, dtype=torch.float64, device=device)
+    # Disjoint send slice per peer (max size - 1 programs) plus receive slots.
+    send_slots = max(1, size - 1)
+    arena = torch.zeros((send_slots + size) * N, dtype=torch.float64,
+                        device=device)
     flags = torch.zeros(size, dtype=torch.uint64, device=device)
     reg_arena, reg_flags = world.register(arena), world.register(flags)
     regions = {
-        "send": world.region("send", reg_arena, arena[:N]),
-        "slots": world.region("slots", reg_arena, arena[N:]),
+        "send": world.region("send", reg_arena, arena[:send_slots * N]),
+        "slots": world.region("slots", reg_arena, arena[send_slots * N:]),
         "flags": world.region("flags", reg_flags, flags),
     }
     table = world.exchange_regions(regions, tag="cg-test-exchange")
@@ -109,9 +117,10 @@ def main():
             for name, peers in partitions.items():
                 with world.compilation(peers=peers):
                     put_values[(len(peers),)](
-                        table.endpoint_handles, arena[:N], send_key,
-                        table.regions("slots"), table.regions("flags"),
-                        peer_lists[name], e, RANK=rank, N=N, num_warps=4)
+                        table.endpoint_handles, arena[:send_slots * N],
+                        send_key, table.regions("slots"),
+                        table.regions("flags"), peer_lists[name], e,
+                        RANK=rank, N=N, num_warps=4)
             if size > 1:
                 # Every Aboleth op compiles inside a compilation scope;
                 # wait_signal uses no endpoint, so any partition does.
@@ -127,7 +136,7 @@ def main():
     us = (time.perf_counter() - start) / args.rounds * 1e6
     last = 10 + args.rounds
 
-    slots = arena[N:].view(size, N).cpu()
+    slots = arena[send_slots * N:].view(size, N).cpu()
     expected = (torch.arange(size, dtype=torch.float64)[:, None] * 1e6
                 + last * 1e3 + torch.arange(N, dtype=torch.float64)[None, :])
     peers = torch.arange(size) != rank
