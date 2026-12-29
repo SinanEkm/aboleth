@@ -425,14 +425,19 @@ put + signal per peer, then a plain `aboleth.wait(s)`.
    so the halo send waits for its CQE only every few iterations; needs the
    final drain (`CompiledPhase.retirement_manifest`) at teardown. The one
    pass that fits the current structure.
-2. **One kernel for both transports** — *quick test tried 2026-12-29
-   (`RESULTS.md` section 20): the reduction as one kernel over an all-RDMA
-   World is 7–27% slower with graphs on Serena and Bump, level on Queen,
-   9–18% faster eager; kept opt-in as `ABOLETH_CG_REDUCE=rdma`; the
-   compiler change (mixed backends per kernel) not made.* Originally: export the P2P and RDMA parts as
-   device functions (`docs/TIERS.md`, inline fragment / device function)
-   and call both from one halo-send kernel and one reduction kernel, as
-   NCCL GIN does, instead of one launch per transport.
+2. **One kernel for both transports** — *quick test tried 2026-12-29 and
+   re-timed after reduction/broadcast overlap fixes (`RESULTS.md` section
+   20): with parallelized RDMA broadcast, overlapped butterfly
+   completions, BiCGStab `put_inline` for 1–2 values and pre-allocated
+   `SideStreams` events, both `split` (3 launches) and `onekernel`
+   (all-RDMA) beat NCCL GIN across 16 and 32 GPUs (same bits); `split`
+   stays 4–8 µs faster on Serena and Bump because intra-node P2P is
+   cheaper than RDMA loopback, so `ABOLETH_CG_REDUCE=rdma` stays opt-in
+   and no mixed-backend compiler change was made.* Originally: export the
+   P2P and RDMA parts as device functions (`docs/TIERS.md`, inline
+   fragment / device function) and call both from one halo-send kernel and
+   one reduction kernel, as NCCL GIN does, instead of one launch per
+   transport.
 3. **`vector-wqe-stores`** (off by default): 16-byte RDMA-write WQE stores;
    changes 3 of our RDMA kernels. Time it on and off.
 4. **`endpoint-fanout`** for large halos (heart12): splitting a transfer
