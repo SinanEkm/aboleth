@@ -425,7 +425,11 @@ put + signal per peer, then a plain `aboleth.wait(s)`.
    so the halo send waits for its CQE only every few iterations; needs the
    final drain (`CompiledPhase.retirement_manifest`) at teardown. The one
    pass that fits the current structure.
-2. **One kernel for both transports:** export the P2P and RDMA parts as
+2. **One kernel for both transports** — *quick test tried 2026-12-29
+   (`RESULTS.md` section 20): the reduction as one kernel over an all-RDMA
+   World is 7–27% slower with graphs on Serena and Bump, level on Queen,
+   9–18% faster eager; kept opt-in as `ABOLETH_CG_REDUCE=rdma`; the
+   compiler change (mixed backends per kernel) not made.* Originally: export the P2P and RDMA parts as
    device functions (`docs/TIERS.md`, inline fragment / device function)
    and call both from one halo-send kernel and one reduction kernel, as
    NCCL GIN does, instead of one launch per transport.
