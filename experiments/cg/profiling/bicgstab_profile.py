@@ -50,7 +50,7 @@ START = ("acgsolvercuda_pipelined_bicgstab_psz_update_kernel",
 CATEGORIES = [  # (category, name pattern), first match wins
     ("spmv", r"csrmv|spmv|csr_partition|vector_scalar_multiply"),
     ("halo", r"SendRecv|halo"),
-    ("allreduce", r"AllReduce|allreduce|reduce_(all|butterfly|gather|leaders|broadcast)_kernel"),
+    ("allreduce", r"AllReduce|allreduce|reduce_(all|butterfly|gather|leaders|broadcast|hier)_kernel"),
     ("dots", r"dot_kernel|reduce_1Block|reduce_partials"),
     ("update", r"bicgstab_(psz|qy|xrw|pszqy)"),
     ("scalars", r"bicgstab_scalars"),
