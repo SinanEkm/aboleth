@@ -122,7 +122,8 @@ ORDER = ["iterations", "wall", "wall, median", "GPU idle",
 SOLVERS = ("acgbicg-rr-2s", "acgbicg-rr-3s", "acgbicg-rr-graph-2s",
            "acgbicg-rr-graph-3s", "triton-eager-rr", "triton-nodes-rr",
            "aboleth-eager-rr", "aboleth-nodes-rr",
-           "aboleth-inplace-eager-rr", "aboleth-inplace-nodes-rr")
+           "aboleth-inplace-eager-rr", "aboleth-inplace-nodes-rr",
+           "aboleth-onekernel-eager-rr", "aboleth-onekernel-nodes-rr")
 
 
 def main():

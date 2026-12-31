@@ -44,7 +44,7 @@ UPDATE = ("acgsolvercuda_pipelined_daxpy_fused_kernel",
 CATEGORIES = [  # (category, name pattern), first match wins
     ("spmv", r"csrmv|spmv_dot_kernel|csr_partition|vector_scalar_multiply"),
     ("halo", r"SendRecv|halo"),
-    ("allreduce", r"AllReduce|allreduce"),
+    ("allreduce", r"AllReduce|allreduce|reduce_(all|butterfly|gather|leaders|broadcast|hier)_kernel"),
     ("dots", r"^dot|reduce_1Block|reduce2_kernel|dot2"),
     ("update", r"daxpy_fused|pipelined_update"),
     ("check/tick", r"check_kernel|tick_kernel"),
@@ -54,7 +54,7 @@ SYNC = ("cudaStreamSynchronize", "cudaEventSynchronize",
         "cudaDeviceSynchronize")
 SOLVERS = ("acg-2s", "acgpcg-2s", "acgpcg-3s", "triton-nodes",
            "triton-graphs", "nccl-nodes", "aboleth-nodes",
-           "aboleth-inplace-nodes")
+           "aboleth-inplace-nodes", "aboleth-onekernel-nodes")
 SKIP = 50  # iterations dropped at each end of the timed solve
 
 
