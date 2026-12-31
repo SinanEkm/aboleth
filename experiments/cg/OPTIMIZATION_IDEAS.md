@@ -49,7 +49,7 @@ that produced 5–24% speedups in `experiments/cg/`.
 
 ---
 
-## 3. WQE / doorbell coalescing for `put + signal` (especially under staged submission)
+## 3. WQE / doorbell lowering for `put + signal` (especially under staged submission)
 
 - **Evidence:** Every halo send and reduction round issues `put` followed by
   `signal` to the same peer. On clusters like MareNostrum 5 where GPU doorbell
@@ -57,12 +57,22 @@ that produced 5–24% speedups in `experiments/cg/`.
   submission goes through the host staged doorbell agent. In section 22's
   32-GPU traces, 3 butterfly rounds in `allreduce2_leaders_kernel` still take
   25–38 µs (vs ~10–12 µs raw IB RTT floor).
-- **Pass idea:**
-  - Fuse a dependent `put` + `signal` into one WQE chain with a **single**
-    doorbell ring (or `RDMA_WRITE_WITH_IMM` when the signal fits in 32 bits).
+- **What the scheduled TTIR dump showed (2026-12-31):** Aboleth **already**
+  batches `put` + `signal` into one `aboleth.submit {batchSize = 2}` (one
+  doorbell ring per peer/round):
+  ```mlir
+  %17 = aboleth.post_inline %7, %16, [%14, %15], %true : (!aboleth.endpoint, !aboleth.remote_region, i64, i64, i1) -> !aboleth.token
+  %20 = aboleth.post_signal %7, %19, %2, %17 : (!aboleth.endpoint, !aboleth.remote_region, i64, !aboleth.token) -> !aboleth.token
+  %21 = aboleth.submit %7, %17, %20 {batchSize = 2 : i32} : (!aboleth.endpoint, !aboleth.token, !aboleth.token) -> !aboleth.token
+  ```
+  The real per-round overhead found in PTX is instead the **RDMA Atomic CAS
+  (`0x11`)** used for `signal` (Idea 6 below), **per-round CQE polling + CQ
+  doorbell** (Idea 7), and **multi-CTA ticket locks** on single-CTA endpoints
+  (Idea 8).
+- **Remaining pass ideas:**
   - Coalesce multiple peer submissions within a CTA/loop into a single
     staged-doorbell agent wake-up.
-  - Also check the existing `TODO` in `python/aboleth/compiler.py:425`:
+  - Check the existing `TODO` in `python/aboleth/compiler.py:425`:
     endpoint-descriptor loads are currently emitted per use instead of cached
     per endpoint and hoisted out of loops.
 - **Where to look:** `docs/RDMA_ABI.md`, `python/aboleth/compiler.py`,
@@ -119,3 +129,241 @@ kernels:
   not fire on our `static_range` communication loops.
 Relaxing pattern-matching preconditions on existing passes may deliver wins
 with far less code.
+
+---
+
+# PTX-Level Findings from Lowered RDMA Kernels (2026-12-31)
+
+Inspected by dumping scheduled TTIR, PTX, and SASS on 4×A100 (`sm_80`) using
+the exact staged RDMA lowering path used on MareNostrum 5:
+
+```bash
+TRITON_CACHE_DIR=/tmp/aboleth_cache_rdma \
+TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=/tmp/aboleth_dump_rdma \
+ABOLETH_DUMP_SCHEDULED_TTIR=1 \
+ABOLETH_CG_TRANSPORT=rdma ABOLETH_RDMA_SUBMIT=staged ABOLETH_CG_FAKE_LSA=2 \
+  .venv/bin/torchrun --standalone --master-addr=127.0.0.1 --nproc-per-node 4 \
+  experiments/cg/cg_pipelined_aboleth.py poisson2d:24 --partition slabs \
+  --maxiter 5 --tol 0 --out /tmp/aboleth_dump_out
+```
+
+**Confirmed already working well in PTX/SASS:**
+- **0 register spills** (`LDL`/`STL` = 0 in both `allreduce2_leaders_kernel.sass`
+  and `halo_send_kernel.sass`).
+- **0 heavy `membar.sys` / `fence.sys` instructions** (uses `st.relaxed.sys`,
+  `st.release.gpu`, `ld.acquire.sys`).
+- **`put` + `signal` batched into 1 `aboleth.submit {batchSize = 2}`** (1
+  doorbell ring per peer/round).
+
+---
+
+## 6. `aboleth.signal` lowers to an RDMA Atomic Compare-And-Swap (`0x11`)
+
+- **Finding:** Every `aboleth.signal(ep, rflags, use, after=t)` in CG and
+  BiCGStab emits an `MLX5_OPCODE_ATOMIC_CS` (opcode `0x11` = `285212672` in
+  big-endian control word; see `write_atomic_signal` in
+  `include/aboleth/Target/RdmaDevice.cuh:338-375`).
+- **Why:** Per `docs/RDMA_ABI.md:49-56`, because our arena is registered with
+  relaxed ordering (for bulk halo bandwidth), `plan-publication` uses a
+  same-QP remote PCIe atomic CAS (plus an 8-byte atomic reply packet back to
+  the sender) so the signal cannot bypass prior writes—even for a 16-byte
+  `put_inline` reduction.
+- **Optimization ideas:**
+  1. Register a small **strictly-ordered reduction buffer** so
+     `plan-publication` lowers `signal` to a cheap 8-byte inline RDMA `WRITE`
+     instead of an RDMA Atomic CAS.
+  2. **Fused payload+flag `put_inline`:** for small contiguous reductions
+     (`[v0, v1, epoch]` = 24 bytes), emit **one 24-byte `put_inline` WQE**
+     instead of two 64-byte WQEs, eliminating the second WQE and the remote
+     PCIe atomic altogether.
+- **Relevant PTX (`allreduce2_leaders_kernel.ptx`, lines 280–376):**
+  ```ptx
+  	.loc	1 396 13                        // cg_pipelined_aboleth.py:396:13 (aboleth.signal)
+  	add.s64 	%rd4, %rd1, 1;
+  	add.s64 	%rd52, %rd32, 88;               // endpoint.atomic_result_lkey
+  	ld.global.nc.b64 %rd51, [%rd52];
+  	add.s64 	%rd74, %rd122, 32;              // atomic result sink address
+  	and.b64 	%rd75, %rd71, %rd4;
+  	mad.lo.s64 	%rd53, %rd75, %rd73, %rd31;     // WQE #2 slot address
+  	cvt.u32.u64 	%r33, %rd4;
+  	and.b32 	%r34, %r33, 65280;
+  	shl.b32 	%r35, %r33, 16;
+  	and.b32 	%r36, %r35, 16711680;
+  	or.b32 	%r37, %r34, %r36;
+  	or.b32 	%r13, %r37, 285212672;          // 0x11000000 = MLX5_OPCODE_ATOMIC_CS (be32)
+  	...
+  	@%p13 st.global.b32 [ %rd53 + 0 ], { %r13 };  // ctrl.opmod_idx_opcode (0x11)
+  	@%p13 st.global.b32 [ %rd54 + 0 ], { %r6 };   // ctrl.qpn_ds (ds = 4)
+  	@%p13 st.global.b32 [ %rd55 + 0 ], { %r14 };  // ctrl.signature_dci_fm (0x08000000 = CQE)
+  	@%p13 st.global.b32 [ %rd56 + 0 ], { %r7 };   // 0
+  	@%p13 st.global.b64 [ %rd58 + 0 ], { %rd57 }; // remote flag addr (be64)
+  	@%p13 st.global.b32 [ %rd59 + 0 ], { %r15 };  // remote rkey (be32)
+  	@%p13 st.global.b32 [ %rd60 + 0 ], { %r7 };   // 0
+  	// Atomic segment: swap = use (epoch), compare = use - 1
+  	@%p13 st.global.b64 [ %rd62 + 0 ], { %rd61 }; // swap_add = be64(epoch)
+  	@%p13 st.global.b64 [ %rd64 + 0 ], { %rd63 }; // compare  = be64(epoch - 1)
+  	// Data segment: 8-byte atomic reply sink on sender
+  	@%p13 st.global.b32 [ %rd65 + 0 ], { %r14 };  // byte_count = be32(8)
+  	@%p13 st.global.b32 [ %rd66 + 0 ], { %r16 };  // atomic_result_lkey (be32)
+  	@%p13 st.global.b64 [ %rd68 + 0 ], { %rd67 }; // atomic_result_sink addr (be64)
+  ```
+
+---
+
+## 7. Full CQE poll + `%clock64` timeout + CQ doorbell on every `put_inline` round
+
+- **Finding:** Every butterfly round in `allreduce2_leaders_kernel` (3 rounds
+  at 32 GPUs, 6 rounds at 256 GPUs) executes a full CQE poll loop (with a
+  `%clock64` read on every iteration), reloads CQE + WQE counter, computes and
+  stores a 4-way error status, updates CQ consumer index, and rings the CQ
+  doorbell (`st.relaxed.sys`).
+- **Why it is unnecessary:** Unlike `aboleth.put`, `aboleth.put_inline` copies
+  the 16-byte payload directly into the WQE—**there is no source buffer to
+  protect**. The only reason to poll a CQE is send-queue reclamation (SQ depth
+  is 64–256 entries vs 2 WQEs per round).
+- **Optimization idea:** Extend `completion-planning` / `self-reclaim` to
+  automatically elide per-round `aboleth.poll` on `put_inline` sends (reclaiming
+  CQEs only every *K* calls or lazily when SQ space runs low), with zero
+  extra reuse buffers required.
+- **Relevant PTX (`allreduce2_leaders_kernel.ptx`, lines 522–609):**
+  ```ptx
+  	mov.u64 %rd110, %clock64;
+  	setp.ne.b64 	%p6, %rd6, 0;
+  $L__BB0_9:                              // CQE spin loop (every butterfly round)
+  	mov.u16 %rs1, 0x0;
+  	ld.volatile.global.b8 { %rs1 }, [ %rd119 + 0 ]; // CQE owner/opcode byte
+  	and.b16 	%rs2, %rs1, 255;
+  	and.b16 	%rs3, %rs1, 1;
+  	setp.ne.b16 	%p7, %rs3, 0;
+  	xor.pred 	%p8, %p6, %p7;
+  	setp.gt.u16 	%p9, %rs2, 239;
+  	or.pred 	%p10, %p9, %p8;
+  	mov.u64 %rd117, %clock64;                       // clock64 read every spin iter
+  	sub.s64 	%rd118, %rd117, %rd110;
+  	setp.lt.u64 	%p11, %rd118, %rd108;           // timeout check
+  	and.pred 	%p12, %p10, %p11;
+  	@%p12 bra 	$L__BB0_9;
+  // %bb.10: reload CQE + WQE counter, advance CQ consumer, ring CQ doorbell, store status
+  	ld.volatile.global.b8  { %rs4 }, [ %rd119 + 0 ];
+  	ld.volatile.global.b16 { %rs5 }, [ %rd120 + 0 ];
+  	...
+  	@%p13 st.global.b64 [ %rd122 + 0 ], { %rd121 }; // update cq_consumer
+  	...
+  	{ .reg .pred first; .reg .u32 tid; mov.u32 tid, %tid.x; setp.eq.u32 first, tid, 0;
+  	  mov.b32 %r59, %r60;
+  	  @first st.relaxed.sys.global.L1::no_allocate.b32 [%rd123], %r60; } // CQ doorbell (sys!)
+  	selp.b64 	%rd126, %rd1, %rd85, %p19;
+  	{ .reg .pred first; .reg .u32 tid; mov.u32 tid, %tid.x; setp.eq.u32 first, tid, 0;
+  	  mov.b64 %rd124, %rd126;
+  	  @first st.release.gpu.global.L1::no_allocate.b64 [%rd125], %rd126; } // completed_tail
+  	...
+  	@%p13 st.global.b64 [ %rd128 + 0 ], { %rd127 }; // error status store
+  ```
+
+---
+
+## 8. Multi-CTA synchronization emitted on single-CTA-per-endpoint kernels
+
+- **Finding:** Even on `allreduce2_leaders_kernel` (launched with `grid=(1,)`,
+  1 warp `.reqntid 32`) and `halo_send_kernel` (1 CTA per unique peer), where
+  two CTAs **never** contend on the same endpoint, Aboleth emits the full
+  multi-CTA ticket-lock protocol on every round:
+  1. `atom.global.gpu.relaxed.add.u64` (ticket reservation)
+  2. `st.shared::cta.b64` + `bar.sync 0` + `ld.shared.b64`
+  3. Queue-space spin-wait (`$L__BB0_1`)
+  4. `doorbell_turn` ticket spin-wait (`$L__BB0_3`)
+  5. `completed_tail` ticket spin-wait (`$L__BB0_7`)
+- **Optimization idea:** Prove (or annotate) single-CTA endpoint ownership
+  (`exclusive` lowering—partially sketched in `RdmaDevice.cuh:168-183` and
+  `ionic_device.cpp`), replacing the global atomic, `bar.sync`, and ticket
+  spin-waits with a plain non-atomic producer-index load+add.
+- **Relevant PTX (`allreduce2_leaders_kernel.ptx`, lines 109–151, 377–387, 488–497):**
+  ```ptx
+  	// 1. Global atomic ticket reserve + shared-mem broadcast + bar.sync (on a 1-warp kernel!)
+  	mov.u32 	%r4, %tid.x;
+  	and.b32 	%r1, %r4, 31;
+  	setp.eq.b32 	%p13, %r1, 0;
+  	mov.b64 	%rd21, 2;
+  	mov.u64 %rd22, 0x0;
+  	@%p13 atom.global.gpu.relaxed.add.u64 %rd22, [ %rd20 + 0 ], %rd21;
+  	mov.b32 	%r3, global_smem;
+  	@%p13 st.shared::cta.b64 [ %r3 + 0 ], %rd22;
+  	bar.sync 	0;
+  	ld.shared.b64 	%rd1, [global_smem];
+
+  	// 2. Queue-space spin-wait
+  $L__BB0_1:
+  	ld.volatile.global.b64 { %rd29 }, [ %rd125 + 0 ];
+  	add.s64 	%rd30, %rd29, %rd2;
+  	setp.gt.u64 	%p1, %rd85, %rd30;
+  	@%p1 bra 	$L__BB0_1;
+
+  	// 3. Doorbell-turn ticket spin-wait (before ringing doorbell)
+  	add.s64 	%rd84, %rd122, 16;
+  $L__BB0_3:
+  	ld.volatile.global.b64 { %rd76 }, [ %rd84 + 0 ];
+  	setp.ne.b64 	%p2, %rd76, %rd1;
+  	@%p2 bra 	$L__BB0_3;
+
+  	// 4. Completed-tail ticket spin-wait (before polling CQE)
+  $L__BB0_7:
+  	ld.volatile.global.b64 { %rd106 }, [ %rd125 + 0 ];
+  	setp.ne.b64 	%p4, %rd106, %rd1;
+  	@%p4 bra 	$L__BB0_7;
+  ```
+
+---
+
+## 9. All threads execute WQE math & `ld.volatile.global` spin-loops, plus 27 scalar WQE stores
+
+- **Finding:**
+  1. In both `allreduce2_leaders_kernel` (32 threads) and `halo_send_kernel`
+     (128 threads = 4 warps), **only the final `st.global` stores** are
+     predicated on `tid == 0` (`@%p13` / `@%p23` / `@first`). All 4 warps in
+     `halo_send_kernel` execute the entire WQE byte-swapping arithmetic **and**
+     all 4 warps issue `ld.volatile.global` inside the spin-loops (`$L__BB0_4`,
+     `$L__BB0_6`, CQE poll), hammering the same global cache line simultaneously.
+  2. With default `vector-wqe-stores=False`, building `put_inline` + `signal`
+     emits **27 separate scalar `st.global.b32`/`b64` instructions** (15 for
+     `put_inline` + 12 for `signal`, including 6 separate stores of literal `0`),
+     whereas `RdmaDevice.cuh` emits 7 `int4` (16-byte) stores.
+- **Optimization ideas:**
+  1. Guard the RDMA WQE-build + submit + poll block under a uniform lane-0 /
+     warp-0 branch so idle warps do not spin on `ld.volatile.global`.
+  2. Debug and fix the eager-BiCGStab hang observed with
+     `ABOLETH_PASSES=+vector-wqe-stores` (`RESULTS.md` section 22) so 16-byte
+     WQE stores can be enabled safely.
+- **Relevant PTX (`allreduce2_leaders_kernel.ptx` lines 198–278; `halo_send_kernel.ptx` lines 391–402, 621–631):**
+  ```ptx
+  	// allreduce2_leaders_kernel.ptx: 15 scalar stores for WQE #1 (put_inline of 2 doubles)
+  	@%p13 st.global.b32 [ %rd35 + 0 ], { %r5 };   // ctrl.opmod_idx_opcode
+  	@%p13 st.global.b32 [ %rd36 + 0 ], { %r6 };   // ctrl.qpn_ds
+  	mov.b32 	%r7, 0;
+  	@%p13 st.global.b32 [ %rd37 + 0 ], { %r7 };   // 0
+  	@%p13 st.global.b32 [ %rd38 + 0 ], { %r7 };   // 0
+  	@%p13 st.global.b64 [ %rd40 + 0 ], { %rd39 }; // remote addr (be64)
+  	@%p13 st.global.b32 [ %rd41 + 0 ], { %r15 };  // remote rkey (be32)
+  	@%p13 st.global.b32 [ %rd42 + 0 ], { %r7 };   // 0
+  	mov.b32 	%r8, 268435584;               // inline header (16 bytes)
+  	@%p13 st.global.b32 [ %rd43 + 0 ], { %r8 };
+  	@%p13 st.global.b32 [ %rd44 + 0 ], { %r9 };   // v0 lo
+  	@%p13 st.global.b32 [ %rd45 + 0 ], { %r10 };  // v0 hi
+  	@%p13 st.global.b32 [ %rd46 + 0 ], { %r11 };  // v1 lo
+  	@%p13 st.global.b32 [ %rd47 + 0 ], { %r12 };  // v1 hi
+  	@%p13 st.global.b32 [ %rd48 + 0 ], { %r7 };   // 0 (padding)
+  	@%p13 st.global.b32 [ %rd49 + 0 ], { %r7 };   // 0 (padding)
+  	@%p13 st.global.b32 [ %rd50 + 0 ], { %r7 };   // 0 (padding)
+  ```
+  ```ptx
+  	// halo_send_kernel.ptx (.reqntid 128 = 4 warps): all 128 threads execute these spin loops
+  $L__BB0_4:
+  	ld.volatile.global.b64 { %rd104 }, [ %rd188 + 0 ]; // unguarded: all 4 warps poll!
+  	add.s64 	%rd105, %rd104, %rd5;
+  	setp.gt.u64 	%p11, %rd157, %rd105;
+  	@%p11 bra 	$L__BB0_4;
+  ...
+  $L__BB0_6:
+  	ld.volatile.global.b64 { %rd148 }, [ %rd156 + 0 ]; // unguarded: all 4 warps poll!
+  	setp.ne.b64 	%p13, %rd148, %rd4;
+  	@%p13 bra 	$L__BB0_6;
+  ```
