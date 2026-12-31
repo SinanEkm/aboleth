@@ -4,7 +4,7 @@ import triton.language as tl
 from cuda.bindings import runtime as cudart
 
 import aboleth.language as aboleth
-from aboleth.compiler import compilation
+from aboleth.compiler import compilation, enabled_optimizations
 
 
 TRANSFER_COUNT = 32
@@ -122,9 +122,16 @@ def run() -> None:
         assert "bar.sync 0" in producer_ttir
         assert "tt.int_to_ptr" in producer_ttir
         assert "-> !tt.ptr<i64>" in producer_ttir
-        assert "tt.atomic_rmw exch, release, sys" in producer_ttir
         assert "membar.sys" not in producer_ptx
-        publication = producer_ptx.index("atom.global.sys.release.exch.b64")
+        if "p2p-release-store" in enabled_optimizations():
+            assert "st.release.sys.global.L1::no_allocate.b64" in producer_ttir
+            assert "tt.atomic_rmw" not in producer_ttir
+            publication = producer_ptx.index(
+                "st.release.sys.global.L1::no_allocate.b64"
+            )
+        else:
+            assert "tt.atomic_rmw exch, release, sys" in producer_ttir
+            publication = producer_ptx.index("atom.global.sys.release.exch.b64")
         last_store = producer_ptx.rfind("st.global", 0, publication)
         copy_barrier = producer_ptx.rfind("bar.sync 0", 0, publication)
         assert 0 <= last_store < copy_barrier < publication
