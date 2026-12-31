@@ -485,19 +485,19 @@ findings** directly corroborated by the 16-GPU Nsight Systems timelines:
 
 ---
 
-## 12. Shared system fence across multi-peer P2P fan-out broadcasts (follow-up to #10)
+## 12. [IMPLEMENTED] Shared system fence across multi-peer P2P fan-out broadcasts (follow-up to #10)
 
-- **Evidence:** After Optimization #01 (`p2p-release-store` + `p2p-wide-inline`),
-  32-GPU H100 Nsight Systems timelines (`job 50890360`, Serena) show that even
-  on a completely idle GPU (SpMV already finished 23 µs earlier),
-  `allreduce2_broadcast_kernel` still takes **6.65 µs** (`reduce_broadcast_kernel`
-  takes **7.55 µs**) to write 16 bytes + a flag to 3 local NVLink peers.
-- **Root cause:** The broadcast loop executes `put_inline(peer); st.release.sys(peer)`
-  separately for each of the 3 peers, triggering **3 sequential system-scope
-  release flushes** (`st.release.sys.global.L1::no_allocate.b64`) back-to-back.
-- **Optimization idea:** When a submission or consecutive unrolled P2P
-  submissions target distinct peers with independent payloads, hoist all
-  `put_inline` payload stores before **one shared `fence.acq_rel.sys`** (or
-  `fence.release.sys` on `sm_90+`) and emit all 3 flag publications as
-  `st.relaxed.sys.global.L1::no_allocate.b64` — reducing 3 system-scope memory
-  drains to 1.
+- **Status:** **Implemented and verified** (`p2p-shared-fence`, enabled by
+  default in `AbolethLowerP2PPass` and `python/aboleth/compiler.py`). Full
+  write-up, PTX memory-model proof, 4×A100 & 16/32×H100 results, and SVG
+  figures in [`optimizations/03_p2p_shared_fence.md`](optimizations/03_p2p_shared_fence.md).
+- **Measured results (MareNostrum 5 H100, 100% bitwise `SAME`, on top of #10 & #11):**
+  - Per-kernel speedup: 32-GPU `Serena` CG `allreduce2_broadcast_kernel`
+    **`6.37 → 3.66 µs` (`1.74×`, `-42.5%`**, `2.25×` vs. original `8.22 µs`);
+    BiCGStab `reduce_broadcast_kernel` **`8.72 → 4.37 µs` (`2.00×`, `-49.9%`)**;
+    16-GPU CG/BiCGStab `7.05 → 3.87 µs` (`1.82×`) / `8.22 → 4.50 µs` (`1.83×`);
+    4×A100 CUDA graph `9.76 → 4.64 µs` (`2.10×`, `2.50×` vs. original `11.60 µs`).
+  - Wall-time speedup (32 H100s, same nodes, job `50906543`): CG `Serena`
+    `-2.99%` (`-2.21 µs/it`), CG `Bump_2911` `-2.53%` (`-2.32 µs/it`),
+    BiCGStab `-rr` `Serena` `-2.72%` (`-4.15 µs/it`), BiCGStab `-rr`
+    `Bump_2911` `-2.33%` (`-4.46 µs/it`).
