@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 470" width="1080" height="470">
+  <defs>
+    <style>
+      .title { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #111827; }
+      .subtitle { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 12.5px; fill: #4b5563; }
+      .panel-title { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #1f2937; }
+      .axis { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 11px; fill: #4b5563; }
+      .lbl { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 10.5px; fill: #1f2937; }
+      .val { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 10px; font-weight: 700; fill: #111827; }
+      .pct { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 10.5px; font-weight: 700; fill: #065f46; }
+    </style>
+  </defs>
+  <rect width="1080" height="470" fill="#ffffff" rx="10"/>
+  <text x="28" y="34" class="title">MareNostrum 5 H100 (16 &amp; 32 GPUs): P2P Staging Elision Speedup &amp; Parity with NCCL GIN</text>
+  <text x="28" y="53" class="subtitle">Same-node A/B comparison (jobs 50903113 &amp; 50903772, Nsight Systems node-level traces); all runs 100% bitwise identical</text>
+  <rect x="24" y="70" width="526" height="378" rx="8" fill="#f9fafb" stroke="#e5e7eb"/>
+  <text x="40" y="96" class="panel-title">(A) P2P halo_send_kernel Latency Before vs. After (µs)</text>
+  <rect x="334" y="84" width="12" height="12" rx="2" fill="#ef4444"/>
+  <text x="350" y="94" class="axis">Before</text>
+  <rect x="404" y="84" width="12" height="12" rx="2" fill="#10b981"/>
+  <text x="420" y="94" class="axis">After (Opt #02)</text>
+  <line x1="132.0" y1="112" x2="132.0" y2="404" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="132.0" y="422" text-anchor="middle" class="axis">0</text>
+  <line x1="188.4" y1="112" x2="188.4" y2="404" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="188.4" y="422" text-anchor="middle" class="axis">10</text>
+  <line x1="244.7" y1="112" x2="244.7" y2="404" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="244.7" y="422" text-anchor="middle" class="axis">20</text>
+  <line x1="301.1" y1="112" x2="301.1" y2="404" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="301.1" y="422" text-anchor="middle" class="axis">30</text>
+  <line x1="357.5" y1="112" x2="357.5" y2="404" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="357.5" y="422" text-anchor="middle" class="axis">40</text>
+  <line x1="413.8" y1="112" x2="413.8" y2="404" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="413.8" y="422" text-anchor="middle" class="axis">50</text>
+  <text x="287.0" y="439" text-anchor="middle" class="axis">Mean P2P halo_send_kernel duration (µs, rank 0)</text>
+  <text x="124" y="134" text-anchor="end" class="lbl" font-weight="600">Bump BiCG</text>
+  <text x="124" y="147" text-anchor="end" class="axis">(16 H100s)</text>
+  <rect x="132" y="123" width="276.6" height="13" rx="3" fill="#ef4444"/>
+  <text x="413.6" y="133" class="val">49.1</text>
+  <rect x="132" y="138" width="115.5" height="13" rx="3" fill="#10b981"/>
+  <text x="252.5" y="148" class="val">20.5</text>
+  <text x="536" y="142" text-anchor="end" class="pct">2.39×</text>
+  <text x="124" y="180" text-anchor="end" class="lbl" font-weight="600">Bump CG</text>
+  <text x="124" y="193" text-anchor="end" class="axis">(16 H100s)</text>
+  <rect x="132" y="169" width="235.5" height="13" rx="3" fill="#ef4444"/>
+  <text x="372.5" y="179" class="val">41.8</text>
+  <rect x="132" y="184" width="86.5" height="13" rx="3" fill="#10b981"/>
+  <text x="223.5" y="194" class="val">15.3</text>
+  <text x="536" y="188" text-anchor="end" class="pct">2.72×</text>
+  <text x="124" y="226" text-anchor="end" class="lbl" font-weight="600">Bump BiCG</text>
+  <text x="124" y="239" text-anchor="end" class="axis">(32 H100s)</text>
+  <rect x="132" y="215" width="110.1" height="13" rx="3" fill="#ef4444"/>
+  <text x="247.1" y="225" class="val">19.5</text>
+  <rect x="132" y="230" width="55.7" height="13" rx="3" fill="#10b981"/>
+  <text x="192.7" y="240" class="val">9.9</text>
+  <text x="536" y="234" text-anchor="end" class="pct">1.97×</text>
+  <text x="124" y="272" text-anchor="end" class="lbl" font-weight="600">Bump CG</text>
+  <text x="124" y="285" text-anchor="end" class="axis">(32 H100s)</text>
+  <rect x="132" y="261" width="82.6" height="13" rx="3" fill="#ef4444"/>
+  <text x="219.6" y="271" class="val">14.7</text>
+  <rect x="132" y="276" width="37.7" height="13" rx="3" fill="#10b981"/>
+  <text x="174.7" y="286" class="val">6.7</text>
+  <text x="536" y="280" text-anchor="end" class="pct">2.19×</text>
+  <text x="124" y="318" text-anchor="end" class="lbl" font-weight="600">Serena BiCG</text>
+  <text x="124" y="331" text-anchor="end" class="axis">(16 H100s)</text>
+  <rect x="132" y="307" width="75.2" height="13" rx="3" fill="#ef4444"/>
+  <text x="212.2" y="317" class="val">13.3</text>
+  <rect x="132" y="322" width="41.1" height="13" rx="3" fill="#10b981"/>
+  <text x="178.1" y="332" class="val">7.3</text>
+  <text x="536" y="326" text-anchor="end" class="pct">1.83×</text>
+  <text x="124" y="364" text-anchor="end" class="lbl" font-weight="600">Serena CG</text>
+  <text x="124" y="377" text-anchor="end" class="axis">(16 H100s)</text>
+  <rect x="132" y="353" width="65.6" height="13" rx="3" fill="#ef4444"/>
+  <text x="202.6" y="363" class="val">11.6</text>
+  <rect x="132" y="368" width="40.1" height="13" rx="3" fill="#10b981"/>
+  <text x="177.1" y="378" class="val">7.1</text>
+  <text x="536" y="372" text-anchor="end" class="pct">1.63×</text>
+  <rect x="566" y="70" width="490" height="378" rx="8" fill="#f9fafb" stroke="#e5e7eb"/>
+  <text x="582" y="96" class="panel-title">(B) Total Halo Kernel Time vs. NCCL GIN (Bump_2911, 16 H100s)</text>
+  <rect x="582" y="108" width="12" height="12" rx="2" fill="#ef4444"/>
+  <text x="598" y="118" class="axis">Aboleth Before</text>
+  <rect x="704" y="108" width="12" height="12" rx="2" fill="#10b981"/>
+  <text x="720" y="118" class="axis">Aboleth + Opt #02</text>
+  <rect x="848" y="108" width="12" height="12" rx="2" fill="#6366f1"/>
+  <text x="864" y="118" class="axis">NCCL GIN</text>
+  <line x1="622" y1="382.0" x2="1038" y2="382.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="614" y="386.0" text-anchor="end" class="axis">0</text>
+  <line x1="622" y1="334.4" x2="1038" y2="334.4" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="614" y="338.4" text-anchor="end" class="axis">40</text>
+  <line x1="622" y1="286.8" x2="1038" y2="286.8" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="614" y="290.8" text-anchor="end" class="axis">80</text>
+  <line x1="622" y1="239.3" x2="1038" y2="239.3" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="614" y="243.3" text-anchor="end" class="axis">120</text>
+  <line x1="622" y1="191.7" x2="1038" y2="191.7" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+  <text x="614" y="195.7" text-anchor="end" class="axis">160</text>
+  <line x1="622" y1="382" x2="1038" y2="382" stroke="#9ca3af"/>
+  <text x="584" y="272" text-anchor="middle" class="axis" transform="rotate(-90 584 272)">Total kernels: halo (µs/iter, mean over 16 ranks)</text>
+  <rect x="656" y="297.4" width="46" height="84.6" rx="4" fill="#ef4444"/>
+  <text x="679.0" y="292.4" text-anchor="middle" class="val">71.1</text>
+  <rect x="712" y="329.2" width="46" height="52.8" rx="4" fill="#10b981"/>
+  <text x="735.0" y="324.2" text-anchor="middle" class="val">44.4</text>
+  <rect x="768" y="329.5" width="46" height="52.5" rx="4" fill="#6366f1"/>
+  <text x="791.0" y="324.5" text-anchor="middle" class="val">44.1</text>
+  <text x="735.0" y="400" text-anchor="middle" class="lbl" font-weight="600">CG Bump_2911 (16 H100s)</text>
+  <text x="735.0" y="416" text-anchor="middle" class="pct">-37.6% (parity!)</text>
+  <rect x="862" y="177.5" width="46" height="204.5" rx="4" fill="#ef4444"/>
+  <text x="885.0" y="172.5" text-anchor="middle" class="val">171.9</text>
+  <rect x="918" y="261.3" width="46" height="120.7" rx="4" fill="#10b981"/>
+  <text x="941.0" y="256.3" text-anchor="middle" class="val">101.5</text>
+  <rect x="974" y="262.5" width="46" height="119.5" rx="4" fill="#6366f1"/>
+  <text x="997.0" y="257.5" text-anchor="middle" class="val">100.5</text>
+  <text x="941.0" y="400" text-anchor="middle" class="lbl" font-weight="600">BiCGStab Bump_2911 (16 H100s)</text>
+  <text x="941.0" y="416" text-anchor="middle" class="pct">-41.0% (parity!)</text>
+  <text x="830" y="439" text-anchor="middle" class="axis">32-GPU BiCGStab wall-time (same nodes): Serena -3.21% (-4.97 µs/it), Queen -1.10%, Bump -0.95%</text>
+</svg>

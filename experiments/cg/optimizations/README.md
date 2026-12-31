@@ -13,6 +13,7 @@ before/after benchmarks, ablation studies, and vector SVG figures.
 | # | Optimization | Pass / Switches | Target | Headline Kernel Gain | Headline Wall-Time Gain (32 H100s) | Write-up & Figures |
 |---|---|---|---|---|---|---|
 | 01 | **P2P Release-Store Signal & Wide Inline Stores** | `p2p-release-store`, `p2p-wide-inline` (enabled by default in `AbolethLowerP2PPass`) | CUDA NVLink P2P (`LowerP2P.cpp`) | **-15% to -22%** on P2P `broadcast`, `gather`, and `halo_send` kernels | **-1.93%** CG Serena (`-1.46 µs/it`), **-1.80%** BiCGStab Serena (`-2.83 µs/it`), **-1.25%** CG Bump (`-1.18 µs/it`), 100% bitwise `SAME` | [01_p2p_release_store_and_wide_inline.md](01_p2p_release_store_and_wide_inline.md) · [protocol SVG](figures/01_p2p_protocol_before_after.svg) · [results SVG](figures/01_p2p_h100_results.svg) |
+| 02 | **P2P Staging Elision (Zero-Copy Direct NVLink Packing)** | `p2p-elide-staging` (enabled by default in `AbolethLowerP2PPass`) | CUDA NVLink P2P (`LowerP2P.cpp`) | **2.4×–2.7× faster** P2P `halo_send_kernel` (`-58%` to `-63%` on Bump); **-38% to -41%** total `kernels: halo` (parity with NCCL GIN); `2 → 0` SASS spills | **-3.21%** BiCGStab Serena (`-4.97 µs/it`), **-1.10%** BiCGStab Queen (`-2.93 µs/it`), **-0.95%** BiCGStab Bump, **-0.93%** CG Serena (on top of #01), 100% bitwise `SAME` | [02_p2p_staging_elision.md](02_p2p_staging_elision.md) · [architecture SVG](figures/02_p2p_staging_before_after.svg) · [results SVG](figures/02_p2p_staging_h100_results.svg) |
 
 ## Structure & Conventions
 
