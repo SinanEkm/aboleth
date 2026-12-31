@@ -207,6 +207,8 @@ void addLowerP2P(PassManager *manager,
       options.releaseStoreSignal = true;
     else if (args[i] == "wide-inline-stores")
       options.wideInlineStores = true;
+    else if (args[i] == "elide-staging")
+      options.elideStaging = true;
     else
       llvm::report_fatal_error(
           llvm::Twine("aboleth_lower_p2p: unknown option ") + args[i]);

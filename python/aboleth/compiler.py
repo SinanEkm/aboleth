@@ -99,6 +99,7 @@ OPTIMIZATIONS = {
     "self-reclaim": True,
     "p2p-release-store": True,
     "p2p-wide-inline": True,
+    "p2p-elide-staging": True,
 }
 # Python target policy also changes generated code when the plugin is unchanged.
 # Include its revision in Triton's persistent cache identity.
@@ -420,6 +421,7 @@ def _stages_hook(
                 hip_library or "",
                 "release-store-signal" if "p2p-release-store" in enabled else "",
                 "wide-inline-stores" if "p2p-wide-inline" in enabled else "",
+                "elide-staging" if "p2p-elide-staging" in enabled else "",
             ]
         elif hip_library is not None:
             arguments = [hip_library]

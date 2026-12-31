@@ -35,7 +35,12 @@ def AbolethLowerP2PPass
     Option<"wideInlineStores", "wide-inline-stores", "bool",
            /*default=*/"false",
            "Emit 64-bit stores for 8-byte-aligned P2P inline payloads instead "
-           "of splitting them into 32-bit words.">
+           "of splitting them into 32-bit words.">,
+    Option<"elideStaging", "elide-staging", "bool",
+           /*default=*/"false",
+           "Elide local HBM staging buffers for P2P puts when an exclusive "
+           "producer store or loop packs the exact transferred byte range, "
+           "redirecting producer stores straight to remote peer memory.">
   ];
 }
 

@@ -6,7 +6,10 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -346,11 +349,589 @@ void emitCooperativeFence(Operation *insertionPoint, bool systemFence) {
   builder.create(state);
 }
 
-LogicalResult lowerPostPut(Operation *insertionPoint, PostPutOp op,
-                           bool detached, llvm::StringRef copyMode,
-                           bool publishedBySignal) {
+// --- P2P staging elision ----------------------------------------------------
+//
+// When a kernel packs sparse or computed elements into a local staging buffer
+// solely to feed a P2P `aboleth.post_put`, lowerPostPut would otherwise write
+// the payload to local HBM, synchronize the CTA, read it back out of local HBM,
+// and copy it over NVLink. On P2P the remote destination is directly
+// store-addressable by the GPU, so when the compiler proves:
+//   1. `post_put` is unconditional (constant-true predicate),
+//   2. an exclusive producer store (or contiguous `scf.for` packing loop) writes
+//      the exact `[0, bytes)` byte range into `srcBase`,
+//   3. `srcBase` has no other uses and no subsequent load aliases it, and
+//   4. the remote destination pointer's defining slice can be hoisted before
+//      the producer without aliasing any intervening write,
+// we redirect the producer store directly to remote peer memory (with a
+// runtime alignment select + tiny byte-copy fallback when the remote pointer
+// is byte-typed) and eliminate the redundant HBM round-trip and copy loops.
+
+std::optional<std::int64_t> constantIntValue(Value value) {
+  if (auto constant = value.getDefiningOp<arith::ConstantIntOp>())
+    return constant.value();
+  if (auto constant = value.getDefiningOp<arith::ConstantOp>()) {
+    if (auto attr = dyn_cast<IntegerAttr>(constant.getValue()))
+      return attr.getInt();
+  }
+  return std::nullopt;
+}
+
+Value stripPtrBitcasts(Value value) {
+  while (auto cast = value.getDefiningOp<triton::BitcastOp>())
+    value = cast.getSrc();
+  return value;
+}
+
+Value stripIntCasts(Value value) {
+  while (Operation *def = value.getDefiningOp()) {
+    if (auto trunc = dyn_cast<arith::TruncIOp>(def)) {
+      value = trunc.getIn();
+    } else if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
+      value = ext.getIn();
+    } else if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
+      value = ext.getIn();
+    } else {
+      break;
+    }
+  }
+  return value;
+}
+
+// Trace a pointer back to its underlying base value for conservative
+// non-aliasing checks (distinct function BlockArguments never alias here).
+Value rootPointer(Value ptr) {
+  while (Operation *def = ptr.getDefiningOp()) {
+    if (auto addptr = dyn_cast<triton::AddPtrOp>(def)) {
+      ptr = addptr.getPtr();
+    } else if (auto cast = dyn_cast<triton::BitcastOp>(def)) {
+      ptr = cast.getSrc();
+    } else if (auto splat = dyn_cast<triton::SplatOp>(def)) {
+      ptr = splat.getSrc();
+    } else if (auto itp = dyn_cast<triton::IntToPtrOp>(def)) {
+      ptr = itp.getSrc();
+    } else if (auto pti = dyn_cast<triton::PtrToIntOp>(def)) {
+      ptr = pti.getSrc();
+    } else {
+      break;
+    }
+  }
+  return ptr;
+}
+
+bool areDistinctFunctionArgs(Value a, Value b) {
+  auto argA = dyn_cast<BlockArgument>(a);
+  auto argB = dyn_cast<BlockArgument>(b);
+  if (!argA || !argB || argA == argB)
+    return false;
+  return argA.getOwner() == argB.getOwner() &&
+         isa_and_nonnull<triton::FuncOp>(argA.getOwner()->getParentOp());
+}
+
+bool matchesScaledCount(Value bytes, Value count, std::int64_t elemBytes) {
+  Value b = stripIntCasts(bytes);
+  Value c = stripIntCasts(count);
+  if (auto bConst = constantIntValue(b)) {
+    if (auto cConst = constantIntValue(c))
+      return *bConst == (*cConst) * elemBytes;
+    return false;
+  }
+  if (elemBytes == 1)
+    return b == c;
+  if (auto mul = b.getDefiningOp<arith::MulIOp>()) {
+    if (auto k = constantIntValue(mul.getRhs());
+        k && *k == elemBytes && stripIntCasts(mul.getLhs()) == c)
+      return true;
+    if (auto k = constantIntValue(mul.getLhs());
+        k && *k == elemBytes && stripIntCasts(mul.getRhs()) == c)
+      return true;
+  }
+  if ((elemBytes & (elemBytes - 1)) == 0) {
+    std::int64_t shift = 0;
+    for (std::int64_t v = elemBytes; v > 1; v >>= 1)
+      ++shift;
+    if (auto shl = b.getDefiningOp<arith::ShLIOp>()) {
+      if (auto k = constantIntValue(shl.getRhs());
+          k && *k == shift && stripIntCasts(shl.getLhs()) == c)
+        return true;
+    }
+  }
+  return false;
+}
+
+bool matchesRange0To(Value value, std::int64_t expectedEnd) {
+  value = stripIntCasts(value);
+  auto range = value.getDefiningOp<triton::MakeRangeOp>();
+  return range && range.getStart() == 0 && range.getEnd() == expectedEnd;
+}
+
+bool matchesSplatOf(Value value, Value expectedScalar) {
+  if (auto splat = value.getDefiningOp<triton::SplatOp>())
+    return stripIntCasts(splat.getSrc()) == stripIntCasts(expectedScalar);
+  return false;
+}
+
+bool matchesLoopIndex(Value idx, Value iv, std::int64_t blockSize) {
+  auto add = idx.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return false;
+  return (matchesSplatOf(add.getLhs(), iv) &&
+          matchesRange0To(add.getRhs(), blockSize)) ||
+         (matchesSplatOf(add.getRhs(), iv) &&
+          matchesRange0To(add.getLhs(), blockSize));
+}
+
+bool matchesUpperBoundMask(Value mask, Value idx, Value ub) {
+  if (!mask)
+    return false;
+  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+  if (!cmp)
+    return false;
+  auto pred = cmp.getPredicate();
+  if ((pred == arith::CmpIPredicate::slt ||
+       pred == arith::CmpIPredicate::ult) &&
+      cmp.getLhs() == idx && matchesSplatOf(cmp.getRhs(), ub))
+    return true;
+  if ((pred == arith::CmpIPredicate::sgt ||
+       pred == arith::CmpIPredicate::ugt) &&
+      cmp.getRhs() == idx && matchesSplatOf(cmp.getLhs(), ub))
+    return true;
+  return false;
+}
+
+struct StagedProducer {
+  Operation *producerOp = nullptr; // scf::ForOp or triton::StoreOp in block
+  Operation *hoistAnchor = nullptr;
+  OpOperand *basePtrUse = nullptr; // operand referencing srcBase to redirect
+  Value srcBase;
+  Type elemType;
+  std::int64_t elemBytes = 0;
+};
+
+// Verify that `srcBase` is used exclusively by the staging store and the
+// `BindLocalRegionOp` feeding `put`, and that no subsequent load in the
+// enclosing function reads from the same root buffer.
+bool verifyExclusiveStaging(Value srcBase, OpOperand *storeUse,
+                            BindLocalRegionOp binding, PostPutOp put,
+                            Operation *producerOp) {
+  if (!binding.getRegion().hasOneUse() ||
+      *binding.getRegion().user_begin() != put.getOperation())
+    return false;
+
+  // Every use of srcBase (transitively through tt.bitcast) must be either
+  // `storeUse` or the `binding` feeding this put.
+  SmallVector<Value> worklist{srcBase};
+  llvm::DenseSet<Value> visited;
+  bool sawBinding = false;
+  bool sawStoreUse = false;
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    if (!visited.insert(cur).second)
+      continue;
+    for (OpOperand &use : cur.getUses()) {
+      if (&use == storeUse) {
+        sawStoreUse = true;
+        continue;
+      }
+      Operation *user = use.getOwner();
+      if (user == binding.getOperation()) {
+        sawBinding = true;
+        continue;
+      }
+      if (auto cast = dyn_cast<triton::BitcastOp>(user)) {
+        worklist.push_back(cast.getResult());
+        continue;
+      }
+      return false;
+    }
+  }
+  if (!sawBinding || !sawStoreUse)
+    return false;
+
+  // No operation after `producerOp` in the enclosing block may read from a
+  // pointer that might alias `srcBase`.
+  Value srcRoot = rootPointer(srcBase);
+  for (Operation *op = producerOp->getNextNode(); op; op = op->getNextNode()) {
+    bool aliasedRead = false;
+    op->walk([&](Operation *nested) {
+      if (nested == binding.getOperation() || nested == put.getOperation())
+        return WalkResult::advance();
+      if (nested->hasTrait<OpTrait::IsTerminator>() ||
+          nested->getName().getStringRef() == "ttg.barrier")
+        return WalkResult::advance();
+      if (nested->getDialect() &&
+          nested->getDialect()->getNamespace() ==
+              AbolethDialect::getDialectNamespace())
+        return WalkResult::advance();
+      if (isMemoryEffectFree(nested))
+        return WalkResult::advance();
+      if (auto load = dyn_cast<triton::LoadOp>(nested)) {
+        if (!areDistinctFunctionArgs(rootPointer(load.getPtr()), srcRoot)) {
+          aliasedRead = true;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      }
+      if (isa<triton::StoreOp>(nested) || nested->getNumRegions() != 0)
+        return WalkResult::advance();
+      auto effects = dyn_cast<MemoryEffectOpInterface>(nested);
+      if (!effects || effects.hasEffect<MemoryEffects::Read>()) {
+        aliasedRead = true;
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (aliasedRead)
+      return false;
+  }
+  return true;
+}
+
+std::optional<StagedProducer> matchStagedProducer(PostPutOp put,
+                                                  SubmitOp submission) {
+  auto predConst = constantIntValue(put.getPredicate());
+  if (!predConst || *predConst == 0)
+    return std::nullopt;
+
+  auto binding = put.getSource().getDefiningOp<BindLocalRegionOp>();
+  if (!binding)
+    return std::nullopt;
+  Value srcBase = stripPtrBitcasts(binding.getPointer());
+  auto srcPtrType = dyn_cast<triton::PointerType>(srcBase.getType());
+  if (!srcPtrType)
+    return std::nullopt;
+  Type elemType = srcPtrType.getPointeeType();
+  if (!elemType.isIntOrFloat())
+    return std::nullopt;
+  unsigned bits = elemType.getIntOrFloatBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+    return std::nullopt;
+  std::int64_t elemBytes = bits / 8;
+
+  Block *block = submission->getBlock();
+  if (put->getBlock() != block)
+    return std::nullopt;
+
+  // Find the single direct consumer of `srcBase` that feeds a tensor tt.store
+  // (either via `tt.splat %srcBase` or `tt.addptr %srcBase, %iv` -> `tt.splat`).
+  triton::StoreOp matchedStore;
+  OpOperand *basePtrUse = nullptr;
+  Operation *producerOp = nullptr;
+  Operation *hoistAnchor = nullptr;
+
+  for (OpOperand &use : srcBase.getUses()) {
+    Operation *user = use.getOwner();
+    if (user == binding.getOperation() || isa<triton::BitcastOp>(user))
+      continue;
+    if (basePtrUse != nullptr)
+      return std::nullopt; // multiple non-binding uses
+
+    triton::SplatOp splat;
+    triton::AddPtrOp ivAddPtr;
+    if (auto s = dyn_cast<triton::SplatOp>(user)) {
+      splat = s;
+    } else if (auto ap = dyn_cast<triton::AddPtrOp>(user)) {
+      if (!ap.getResult().hasOneUse())
+        return std::nullopt;
+      splat = dyn_cast<triton::SplatOp>(*ap.getResult().user_begin());
+      ivAddPtr = ap;
+    }
+    if (!splat || !splat.getResult().hasOneUse())
+      return std::nullopt;
+    auto vecAddPtr =
+        dyn_cast<triton::AddPtrOp>(*splat.getResult().user_begin());
+    if (!vecAddPtr || !vecAddPtr.getResult().hasOneUse())
+      return std::nullopt;
+    auto store =
+        dyn_cast<triton::StoreOp>(*vecAddPtr.getResult().user_begin());
+    if (!store || store.getPtr() != vecAddPtr.getResult())
+      return std::nullopt;
+    auto tensorPtrType = dyn_cast<RankedTensorType>(store.getPtr().getType());
+    if (!tensorPtrType || tensorPtrType.getRank() != 1)
+      return std::nullopt;
+    std::int64_t vecLen = tensorPtrType.getDimSize(0);
+    if (vecLen <= 0)
+      return std::nullopt;
+
+    // Pattern A: store lives directly inside an `scf.for` in `block`.
+    if (auto loop = dyn_cast<scf::ForOp>(store->getParentOp())) {
+      if (loop->getBlock() != block || !loop->isBeforeInBlock(submission))
+        return std::nullopt;
+      auto lb = constantIntValue(loop.getLowerBound());
+      auto step = constantIntValue(loop.getStep());
+      if (!lb || *lb != 0 || !step || *step != vecLen)
+        return std::nullopt;
+      Value ub = loop.getUpperBound();
+      if (!matchesScaledCount(put.getBytes(), ub, elemBytes))
+        return std::nullopt;
+
+      Value iv = loop.getInductionVar();
+      Value vecOff = vecAddPtr.getOffset();
+      bool indexOk = false;
+      Value fullIdx;
+      if (!ivAddPtr) {
+        indexOk = matchesLoopIndex(vecOff, iv, vecLen);
+        fullIdx = vecOff;
+      } else if (stripIntCasts(ivAddPtr.getOffset()) == stripIntCasts(iv) &&
+                 matchesRange0To(vecOff, vecLen)) {
+        indexOk = true;
+      }
+      if (!indexOk)
+        return std::nullopt;
+
+      // Mask must guard [0, ub), or ub must be a positive constant multiple of
+      // vecLen when unmasked.
+      if (Value mask = store.getMask()) {
+        if (!fullIdx || !matchesUpperBoundMask(mask, fullIdx, ub))
+          return std::nullopt;
+      } else {
+        auto ubConst = constantIntValue(ub);
+        if (!ubConst || *ubConst <= 0 || (*ubConst % vecLen) != 0)
+          return std::nullopt;
+      }
+
+      matchedStore = store;
+      basePtrUse = &use;
+      producerOp = loop.getOperation();
+      hoistAnchor = producerOp;
+      if (user->getBlock() == block && user->isBeforeInBlock(producerOp))
+        hoistAnchor = user;
+    } else if (store->getBlock() == block &&
+               store->isBeforeInBlock(submission)) {
+      // Pattern B: single-block vector store `tt.store (srcBase + arange(0,N))`
+      if (ivAddPtr || !matchesRange0To(vecAddPtr.getOffset(), vecLen))
+        return std::nullopt;
+      if (Value mask = store.getMask()) {
+        auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+        if (!cmp)
+          return std::nullopt;
+        Value countVal;
+        auto pred = cmp.getPredicate();
+        if ((pred == arith::CmpIPredicate::slt ||
+             pred == arith::CmpIPredicate::ult) &&
+            cmp.getLhs() == vecAddPtr.getOffset()) {
+          if (auto sp = cmp.getRhs().getDefiningOp<triton::SplatOp>())
+            countVal = sp.getSrc();
+        } else if ((pred == arith::CmpIPredicate::sgt ||
+                    pred == arith::CmpIPredicate::ugt) &&
+                   cmp.getRhs() == vecAddPtr.getOffset()) {
+          if (auto sp = cmp.getLhs().getDefiningOp<triton::SplatOp>())
+            countVal = sp.getSrc();
+        }
+        if (!countVal)
+          return std::nullopt;
+        auto countConst = constantIntValue(stripIntCasts(countVal));
+        if (!countConst || *countConst <= 0 || *countConst > vecLen)
+          return std::nullopt;
+        if (!matchesScaledCount(put.getBytes(), countVal, elemBytes))
+          return std::nullopt;
+      } else {
+        auto bytesConst = constantIntValue(stripIntCasts(put.getBytes()));
+        if (!bytesConst || *bytesConst != vecLen * elemBytes)
+          return std::nullopt;
+      }
+      matchedStore = store;
+      basePtrUse = &use;
+      producerOp = store.getOperation();
+      hoistAnchor = producerOp;
+      if (user->getBlock() == block && user->isBeforeInBlock(producerOp))
+        hoistAnchor = user;
+    } else {
+      return std::nullopt;
+    }
+  }
+
+  if (!matchedStore || !basePtrUse || !producerOp)
+    return std::nullopt;
+  if (!verifyExclusiveStaging(srcBase, basePtrUse, binding, put, producerOp))
+    return std::nullopt;
+
+  StagedProducer result;
+  result.producerOp = producerOp;
+  result.hoistAnchor = hoistAnchor;
+  result.basePtrUse = basePtrUse;
+  result.srcBase = srcBase;
+  result.elemType = elemType;
+  result.elemBytes = elemBytes;
+  return result;
+}
+
+// Collect the backward slice of `remotePtr` that lies in `block` at or after
+// `hoistAnchor`, proving it can be safely hoisted ahead of `hoistAnchor`.
+bool collectHoistableSlice(Value remotePtr, Operation *hoistAnchor,
+                           Block *block,
+                           SmallVectorImpl<Operation *> &toHoist) {
+  llvm::SmallSetVector<Operation *, 16> slice;
+  SmallVector<Value> worklist{remotePtr};
+
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    Operation *def = cur.getDefiningOp();
+    if (!def)
+      continue; // block argument dominates the entire block
+    if (def->getBlock() != block) {
+      // Must come from a strictly dominating outer block, never nested inside
+      // an op inside `block` (like `producerOp`).
+      if (hoistAnchor->isProperAncestor(def))
+        return false;
+      continue;
+    }
+    if (def->isBeforeInBlock(hoistAnchor))
+      continue;
+    if (!slice.insert(def))
+      continue;
+    if (def->getNumRegions() != 0)
+      return false;
+    if (def->getDialect() &&
+        def->getDialect()->getNamespace() ==
+            AbolethDialect::getDialectNamespace())
+      return false;
+
+    if (!isMemoryEffectFree(def)) {
+      auto load = dyn_cast<triton::LoadOp>(def);
+      if (!load)
+        return false;
+      Value loadRoot = rootPointer(load.getPtr());
+      // Prove no memory-writing operation between `hoistAnchor` and `def`
+      // can alias `load`.
+      for (Operation *op = hoistAnchor; op && op != def;
+           op = op->getNextNode()) {
+        bool mayAlias = false;
+        op->walk([&](Operation *nested) {
+          if (nested->getNumRegions() != 0)
+            return WalkResult::advance();
+          if (isMemoryEffectFree(nested))
+            return WalkResult::advance();
+          if (auto store = dyn_cast<triton::StoreOp>(nested)) {
+            if (!areDistinctFunctionArgs(loadRoot,
+                                         rootPointer(store.getPtr()))) {
+              mayAlias = true;
+              return WalkResult::interrupt();
+            }
+            return WalkResult::advance();
+          }
+          if (isa<triton::LoadOp>(nested))
+            return WalkResult::advance();
+          // Unknown side-effecting op (barrier, atomic, inline asm, etc.):
+          // check if it has write effects.
+          auto effects = dyn_cast<MemoryEffectOpInterface>(nested);
+          if (!effects || effects.hasEffect<MemoryEffects::Write>()) {
+            mayAlias = true;
+            return WalkResult::interrupt();
+          }
+          return WalkResult::advance();
+        });
+        if (mayAlias)
+          return false;
+      }
+    }
+
+    for (Value operand : def->getOperands())
+      worklist.push_back(operand);
+  }
+
+  toHoist.assign(slice.begin(), slice.end());
+  llvm::sort(toHoist, [](Operation *a, Operation *b) {
+    return a->isBeforeInBlock(b);
+  });
+  return true;
+}
+
+bool tryElideStagedP2PPut(SubmitOp submission, PostPutOp op,
+                          bool publishedBySignal) {
+  auto matched = matchStagedProducer(op, submission);
+  if (!matched)
+    return false;
+  auto destination = materializeRemoteRegion(op.getDestination(), op);
+  if (failed(destination))
+    return false;
+
+  Block *block = submission->getBlock();
+  SmallVector<Operation *> toHoist;
+  if (!collectHoistableSlice(destination->pointer, matched->hoistAnchor, block,
+                             toHoist))
+    return false;
+
+  // Hoist the remote destination address computation before the producer.
+  for (Operation *hoisted : toHoist)
+    hoisted->moveBefore(matched->hoistAnchor);
+
+  Location loc = op.getLoc();
+  OpBuilder preBuilder(matched->hoistAnchor);
+
+  bool staticallyAligned = (matched->elemBytes == 1);
+  if (auto remotePtrTy =
+          dyn_cast<triton::PointerType>(destination->pointer.getType())) {
+    Type remoteElem = remotePtrTy.getPointeeType();
+    if (remoteElem.isIntOrFloat() &&
+        remoteElem.getIntOrFloatBitWidth() >=
+            static_cast<unsigned>(matched->elemBytes * 8))
+      staticallyAligned = true;
+  }
+
+  if (staticallyAligned) {
+    Value remoteTyped = destination->pointer;
+    if (remoteTyped.getType() != matched->srcBase.getType())
+      remoteTyped = triton::BitcastOp::create(
+          preBuilder, loc, matched->srcBase.getType(), remoteTyped);
+    matched->basePtrUse->set(remoteTyped);
+
+    if (!submission.getProducerBarrier())
+      emitCooperativeFence(submission, /*systemFence=*/!publishedBySignal);
+    else if (!publishedBySignal)
+      emitCooperativeFence(submission, /*systemFence=*/true);
+    return true;
+  }
+
+  // Dynamic byte-typed remote pointer: check alignment once before the packing
+  // loop. On the fast path (aligned, e.g. 8-byte ghost slots) the packing loop
+  // writes directly over NVLink; on the rare unaligned path it falls back to
+  // local staging plus a byte-wise copy after the CTA barrier.
+  Value remoteAddr = pointerAddress(preBuilder, loc, destination->pointer);
+  Value srcAddr = pointerAddress(preBuilder, loc, matched->srcBase);
+  Value alignMask = arith::ConstantOp::create(
+      preBuilder, loc, preBuilder.getI64Type(),
+      preBuilder.getI64IntegerAttr(matched->elemBytes - 1));
+  Value misalign = arith::AndIOp::create(preBuilder, loc, remoteAddr, alignMask);
+  Value zero64 = arith::ConstantOp::create(preBuilder, loc,
+                                           preBuilder.getI64Type(),
+                                           preBuilder.getI64IntegerAttr(0));
+  Value aligned = arith::CmpIOp::create(
+      preBuilder, loc, arith::CmpIPredicate::eq, misalign, zero64);
+  Value targetAddr =
+      arith::SelectOp::create(preBuilder, loc, aligned, remoteAddr, srcAddr);
+  Value targetPtr =
+      pointerFromAddress(preBuilder, loc, targetAddr, matched->elemType);
+  matched->basePtrUse->set(targetPtr);
+
+  OpBuilder postBuilder(submission);
+  if (!submission.getProducerBarrier())
+    emitCooperativeFence(submission, /*systemFence=*/false);
+
+  Value unaligned = arith::XOrIOp::create(
+      postBuilder, loc, aligned,
+      arith::ConstantOp::create(postBuilder, loc, postBuilder.getI1Type(),
+                                postBuilder.getBoolAttr(true)));
+  auto fallback = scf::IfOp::create(postBuilder, loc, TypeRange{}, unaligned,
+                                    /*withElseRegion=*/false);
+  postBuilder.setInsertionPoint(fallback.thenBlock()->getTerminator());
+  emitCopyLoop(postBuilder, loc, srcAddr, remoteAddr, op.getBytes(),
+               /*step=*/1, postBuilder.getI8Type(), /*perThread=*/false);
+  if (!publishedBySignal)
+    emitCooperativeFence(submission, /*systemFence=*/true);
+  return true;
+}
+
+LogicalResult lowerPostPut(SubmitOp submission, PostPutOp op, bool detached,
+                           llvm::StringRef copyMode, bool publishedBySignal,
+                           bool elideStaging) {
+  Operation *insertionPoint = submission.getOperation();
   OpBuilder builder(insertionPoint);
   Location loc = op.getLoc();
+  if (elideStaging && !detached && copyMode.empty() &&
+      !emit::hipDeviceLibrary(builder)) {
+    if (tryElideStagedP2PPut(submission, op, publishedBySignal))
+      return success();
+  }
   auto source = materializeLocalRegion(op.getSource(), op);
   auto destination = materializeRemoteRegion(op.getDestination(), op);
   if (failed(source) || failed(destination))
@@ -650,6 +1231,7 @@ void LowerP2P::runOnOperation() {
   const std::string mode = copyMode;
   const bool useReleaseStore = releaseStoreSignal;
   const bool useWideInline = wideInlineStores;
+  const bool useElideStaging = elideStaging;
   // Peer memory needs no queue: a submission is just its transfers, and
   // completion is established by the release store the signal already emits.
   auto lowerSubmission = [&](SubmitOp submission, PollOp) -> LogicalResult {
@@ -671,7 +1253,7 @@ void LowerP2P::runOnOperation() {
       return failure();
     auto onPut = [&](PostPutOp put, std::size_t index) {
       return lowerPostPut(submission, put, detachedFragment, mode,
-                          lastSignal && index < *lastSignal);
+                          lastSignal && index < *lastSignal, useElideStaging);
     };
     auto onSignal = [&](PostSignalOp signal, std::size_t) {
       return lowerPostSignal(submission, signal, detachedFragment,
