@@ -209,6 +209,8 @@ void addLowerP2P(PassManager *manager,
       options.wideInlineStores = true;
     else if (args[i] == "elide-staging")
       options.elideStaging = true;
+    else if (args[i] == "shared-fence")
+      options.sharedFence = true;
     else
       llvm::report_fatal_error(
           llvm::Twine("aboleth_lower_p2p: unknown option ") + args[i]);

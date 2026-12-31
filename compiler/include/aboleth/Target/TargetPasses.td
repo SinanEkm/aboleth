@@ -40,7 +40,12 @@ def AbolethLowerP2PPass
            /*default=*/"false",
            "Elide local HBM staging buffers for P2P puts when an exclusive "
            "producer store or loop packs the exact transferred byte range, "
-           "redirecting producer stores straight to remote peer memory.">
+           "redirecting producer stores straight to remote peer memory.">,
+    Option<"sharedFence", "shared-fence", "bool",
+           /*default=*/"false",
+           "Fuse consecutive independent P2P fan-out submissions in the same "
+           "block to share one fence.acq_rel.sys followed by st.relaxed.sys "
+           "signals instead of issuing one st.release.sys drain per peer.">
   ];
 }
 

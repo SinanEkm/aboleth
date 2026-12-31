@@ -1033,7 +1033,9 @@ LogicalResult lowerPostPut(SubmitOp submission, PostPutOp op, bool detached,
 }
 
 LogicalResult lowerPostSignal(Operation *insertionPoint, PostSignalOp op,
-                              bool detached, bool releaseStoreSignal) {
+                              bool detached, bool releaseStoreSignal,
+                              emit::StoreOrder order =
+                                  emit::StoreOrder::ReleaseSys) {
   OpBuilder builder(insertionPoint);
   Location loc = op.getLoc();
   auto signalValue = materializeSignalValue(builder, op.getSource(), op);
@@ -1054,11 +1056,11 @@ LogicalResult lowerPostSignal(Operation *insertionPoint, PostSignalOp op,
     return success();
   }
   if (releaseStoreSignal) {
-    // One-way posted release-system store: carries the exact same
-    // release/system ordering as atom.release.sys.exch without an NVLink
-    // round-trip reply or Triton's scalar-atomic bar.sync broadcast.
+    // One-way posted release-system (or relaxed-system after a shared
+    // fence.acq_rel.sys) store: avoids NVLink atomic round-trips and
+    // Triton's scalar-atomic bar.sync broadcast.
     emit::releaseStore64(builder, loc, destination->pointer, value,
-                         /*firstLaneOnly=*/!detached);
+                         /*firstLaneOnly=*/!detached, order);
     return success();
   }
   if (detached) {
@@ -1214,6 +1216,85 @@ LogicalResult lowerPublishHead(PublishHeadOp) {
   return success();
 }
 
+void emitSingleLaneSystemFence(Operation *insertionPoint) {
+  OpBuilder builder(insertionPoint);
+  Location loc = insertionPoint->getLoc();
+  triton::ElementwiseInlineAsmOp::create(
+      builder, loc, TypeRange{builder.getI32Type()},
+      "{ .reg .pred first; .reg .u32 tid; "
+      "mov.u32 tid, %tid.x; setp.eq.u32 first, tid, 0; "
+      "mov.u32 $0, 0; @first fence.acq_rel.sys; }",
+      "=r", /*isPure=*/false, /*pack=*/1, ValueRange{});
+}
+
+bool isFusibleFanoutSubmission(SubmitOp submission) {
+  if (submission.getExternalPublication())
+    return false;
+  bool sawSignal = false;
+  for (Value transfer : submission.getTransfers()) {
+    Operation *def = transfer.getDefiningOp();
+    if (auto signal = dyn_cast_or_null<PostSignalOp>(def)) {
+      if (signal.getExpected())
+        return false;
+      sawSignal = true;
+      continue;
+    }
+    if (isa_and_nonnull<PostPutOp, PostInlineOp>(def)) {
+      // Do not reorder a payload transfer that follows a signal in the same
+      // submission.
+      if (sawSignal)
+        return false;
+      continue;
+    }
+    return false;
+  }
+  return sawSignal;
+}
+
+bool isSafeBetweenFanoutSubmissions(Operation *op) {
+  if (op->getNumRegions() != 0)
+    return false;
+  if (isa<EndpointOp, BindRemoteRegionOp, BindLocalRegionOp, PostPutOp,
+          PostInlineOp, PostSignalOp, PollOp>(op))
+    return true;
+  if (isa<triton::LoadOp>(op))
+    return true;
+  return isMemoryEffectFree(op);
+}
+
+// Group maximal runs of >= 2 consecutive independent P2P submissions in the
+// same block so their payload stores can be issued in parallel ahead of one
+// shared `fence.acq_rel.sys` followed by `st.relaxed.sys` signals.
+llvm::DenseMap<Operation *, bool> findSharedFenceGroups(ModuleOp module) {
+  llvm::DenseMap<Operation *, bool> groupEnd;
+  module.walk([&](Block *block) {
+    SmallVector<SubmitOp> currentRun;
+    auto flushRun = [&]() {
+      if (currentRun.size() >= 2) {
+        for (std::size_t i = 0; i < currentRun.size(); ++i)
+          groupEnd[currentRun[i].getOperation()] = (i + 1 == currentRun.size());
+      }
+      currentRun.clear();
+    };
+    for (Operation &op : *block) {
+      if (auto submission = dyn_cast<SubmitOp>(&op)) {
+        if (!isFusibleFanoutSubmission(submission)) {
+          flushRun();
+          continue;
+        }
+        if (!currentRun.empty() && submission.getProducerBarrier())
+          flushRun();
+        currentRun.push_back(submission);
+        continue;
+      }
+      if (!currentRun.empty() && !isSafeBetweenFanoutSubmissions(&op))
+        flushRun();
+    }
+    flushRun();
+  });
+  return groupEnd;
+}
+
 } // namespace
 
 void LowerP2P::runOnOperation() {
@@ -1232,6 +1313,14 @@ void LowerP2P::runOnOperation() {
   const bool useReleaseStore = releaseStoreSignal;
   const bool useWideInline = wideInlineStores;
   const bool useElideStaging = elideStaging;
+  const bool useSharedFence =
+      sharedFence && useReleaseStore && !detachedFragment &&
+      hipDeviceLibrary.empty();
+  llvm::DenseMap<Operation *, bool> sharedFenceGroupEnd;
+  if (useSharedFence)
+    sharedFenceGroupEnd = findSharedFenceGroups(getOperation());
+  SmallVector<PostSignalOp> deferredSignals;
+
   // Peer memory needs no queue: a submission is just its transfers, and
   // completion is established by the release store the signal already emits.
   auto lowerSubmission = [&](SubmitOp submission, PollOp) -> LogicalResult {
@@ -1251,19 +1340,37 @@ void LowerP2P::runOnOperation() {
             /*onNop=*/{},
             [](PostInlineOp, std::size_t) { return success(); })))
       return failure();
+    auto groupIt = sharedFenceGroupEnd.find(submission.getOperation());
+    const bool inSharedGroup = (groupIt != sharedFenceGroupEnd.end());
     auto onPut = [&](PostPutOp put, std::size_t index) {
       return lowerPostPut(submission, put, detachedFragment, mode,
                           lastSignal && index < *lastSignal, useElideStaging);
     };
-    auto onSignal = [&](PostSignalOp signal, std::size_t) {
+    auto onSignal = [&](PostSignalOp signal, std::size_t) -> LogicalResult {
+      if (inSharedGroup) {
+        deferredSignals.push_back(signal);
+        return success();
+      }
       return lowerPostSignal(submission, signal, detachedFragment,
                              useReleaseStore);
     };
     auto onInline = [&](PostInlineOp put, std::size_t) {
       return lowerPostInline(submission, put, detachedFragment, useWideInline);
     };
-    return forEachTransfer(submission, onPut, onSignal, /*onNop=*/{},
-                           onInline);
+    if (failed(forEachTransfer(submission, onPut, onSignal, /*onNop=*/{},
+                               onInline)))
+      return failure();
+    if (inSharedGroup && groupIt->second) {
+      emitSingleLaneSystemFence(submission);
+      for (PostSignalOp sig : deferredSignals) {
+        if (failed(lowerPostSignal(submission, sig, /*detached=*/false,
+                                   /*releaseStoreSignal=*/true,
+                                   emit::StoreOrder::RelaxedSys)))
+          return failure();
+      }
+      deferredSignals.clear();
+    }
+    return success();
   };
 
   auto lowerDrainOp = [&](DrainOp) -> LogicalResult {
