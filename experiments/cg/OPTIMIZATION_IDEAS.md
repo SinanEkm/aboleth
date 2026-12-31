@@ -4,6 +4,33 @@ Captured 2026-12-31 from the MareNostrum 5 audit, manual solver fixes
 (`RESULTS.md` section 20), and post-fix 32-GPU Nsight Systems profiles
 (`RESULTS.md` section 22).
 
+## How to reproduce and inspect locally
+
+All analysis scripts and full usage documentation live in
+`experiments/cg/ir_analysis/` (see `ir_analysis/README.md`):
+
+```bash
+# 1. Dump Scheduled TTIR, Lowered TTIR, PTX, and SASS locally on 4 GPUs
+#    (defaults: SOLVER=cg TRANSPORT=rdma REDUCE=split FAKE_LSA=2)
+experiments/cg/ir_analysis/dump_local_ir.sh /tmp/aboleth-ir-dump
+
+#    Or inspect P2P lowering locally:
+TRANSPORT=auto experiments/cg/ir_analysis/dump_local_ir.sh /tmp/aboleth-ir-p2p
+
+# 2. Inspect any local or MN5 dump without reading raw PTX:
+python experiments/cg/ir_analysis/inspect_aboleth_ir.py /tmp/aboleth-ir-dump
+python experiments/cg/ir_analysis/inspect_aboleth_ir.py /tmp/aboleth-ir-dump --scheduled allreduce2_leaders_kernel
+python experiments/cg/ir_analysis/inspect_aboleth_ir.py /tmp/aboleth-ir-dump --lowered allreduce2_leaders_kernel
+python experiments/cg/ir_analysis/inspect_aboleth_ir.py /tmp/aboleth-ir-dump --ptx allreduce2_leaders_kernel
+
+# 3. Reproduce multi-node H100 dumps + Nsight Systems profiles on MareNostrum 5:
+#    sbatch --nodes=4 --ntasks-per-node=4 --output=$LOGS/%x-%j.out \
+#      --export=ALL,GPUS=16 ir_analysis/profile_dump_aboleth.sbatch
+#    Then analyse exported profiles with:
+#      python profiling/pipelined_profile.py <dir> [--timeline aboleth-nodes 0]
+#      python profiling/bicgstab_profile.py  <dir> [--timeline aboleth-nodes-rr 0]
+```
+
 Most of Aboleth's 20 existing `ABOLETH_PASSES` switches (`python/aboleth/compiler.py`)
 target MoE/KV-cache patterns (many sends per kernel to the same peer, structured
 loops, record domains); 18 of 20 did not change our CG/BiCGStab kernels. The
@@ -367,3 +394,80 @@ ABOLETH_CG_TRANSPORT=rdma ABOLETH_RDMA_SUBMIT=staged ABOLETH_CG_FAKE_LSA=2 \
   	setp.ne.b64 	%p13, %rd148, %rd4;
   	@%p13 bra 	$L__BB0_6;
   ```
+
+---
+
+# Multi-Node H100 (`sm_90a`) Scorecard & P2P Lowered-TTIR Findings (2026-12-31)
+
+Captured on MareNostrum 5 across 4 nodes / 16 H100s (job `50883379`,
+`ir_analysis/profile_dump_aboleth.sbatch`, Serena, real mixed P2P + 4-node
+RDMA). Generated with `ir_analysis/inspect_aboleth_ir.py` on rank 0 (node
+leader: 2 RDMA butterfly rounds + 3 local NVLink peers):
+
+| Kernel (`sm_90a`, rank 0) | Threads | Transport / Signal | `atom.*` | `bar.sync` | `scf.while` | `%clock64` | `st.*.sys` | Scalar WQE st | SASS spills |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| CG `allreduce2_leaders_kernel` (`split`) | 32 | `RDMA(CAS)` | 2 | 3 | 10 | 4 | 4 | 60 | 0 |
+| CG `allreduce2_broadcast_kernel` (`split`) | 32 | **`P2P(EXCH)`** | **3** | **3** | 0 | 0 | 0 | 13 | 0 |
+| CG `allreduce2_hier_kernel` (`onekernel`) | 32 | `RDMA(CAS)` | **5** | **10** | **25** | **10** | **10** | **150** | 0 |
+| BiCGStab `reduce_leaders_kernel` (`split`) | 32 | `RDMA(CAS)` | 2 | 3–4 | 10 | 4 | 4 | 51–59 | 0 |
+| BiCGStab `reduce_hier_kernel` (`onekernel`) | 32 | `RDMA(CAS)` | **5** | **10–12** | **25** | **10** | **10** | **126–148** | 0 |
+| CG/BiCGStab `halo_send_kernel` (P2P) | 128 | **`P2P(EXCH)`** | 1 | **3** | 0 | 0 | 0 | 25 | **2** |
+| CG/BiCGStab `halo_wait_kernel` | 32 | `P2P` | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
+
+This confirmed that the RDMA overhead from Ideas #6–#9 scales linearly with
+the number of sends per kernel (`onekernel` on 4 nodes already hits 25 spin
+loops, 10 `bar.sync`s, 10 `%clock64` reads, 10 `st.relaxed.sys` doorbells,
+5 RDMA Atomic CAS, and 150 scalar WQE stores) and revealed **two new P2P
+findings** directly corroborated by the 16-GPU Nsight Systems timelines:
+
+---
+
+## 10. P2P `aboleth.signal` emits `tt.atomic_rmw exch, release, sys` (+ `bar.sync`) and splits inline stores into `i32`
+
+- **Evidence:** In 16- and 32-GPU Nsight Systems timelines (`RESULTS.md`
+  section 22), intra-node NVLink `allreduce2_broadcast_kernel` /
+  `reduce_broadcast_kernel` takes **8.7–13.4 µs** per call (**25.5 µs/iter**
+  on Bump BiCGStab) just to send 2–3 doubles to 3 same-node peers (vs ~1.5 µs
+  NVLink store floor).
+- **Finding in Lowered TTIR (`allreduce2_broadcast_kernel.ttir`):**
+  ```mlir
+  // Repeated 3x (once per local NVLink peer):
+  tt.store %t_11, %t_5 : !tt.ptr<i32>       // 2 doubles split into 4x 32-bit stores!
+  tt.store %t_12, %t_7 : !tt.ptr<i32>
+  tt.store %t_13, %t_8 : !tt.ptr<i32>
+  tt.store %t_14, %t_10 : !tt.ptr<i32>
+  %s_15 = tt.atomic_rmw exch, release, sys, %s, %use_1 : (!tt.ptr<i64>, i64) -> i64
+  ```
+  Every P2P `aboleth.signal` lowers to an NVLink `atomic_rmw exch, release, sys`
+  (an atomic RMW returning the old value, which Triton wraps in a `bar.sync 0`
+  per peer—3 atomics and 3 barriers per broadcast!), and each 16-byte
+  `put_inline` is split into 4× `i32` stores.
+- **Optimization idea:** Lower P2P `aboleth.signal` to a plain non-atomic
+  `st.release.sys.global.b64` (zero return value, zero `bar.sync`) and pack
+  inline P2P payload writes as 64-/128-bit vector stores.
+
+---
+
+## 11. P2P `halo_send_kernel` double-copies through a local HBM staging buffer (+ `ttg.barrier` + byte tail loops + 2 SASS spills)
+
+- **Evidence:** In 16- and 32-GPU Nsight Systems profiles (`RESULTS.md`
+  section 22), Aboleth's `kernels: halo` is **55–60% longer** than NCCL GIN's
+  (70.7 vs 44.1 µs on 16-GPU Bump CG; 154.6 vs 100.5 µs on 16-GPU Bump
+  BiCGStab; 181.3 vs 115.7 µs on 16-GPU Queen BiCGStab).
+- **Finding in Lowered TTIR (`halo_send_kernel.ttir`, P2P):**
+  ```mlir
+  L 59: tt.store %1, %4, %live_27 : tensor<1024x!tt.ptr<f64>>   // 1) Pack w[send_index] into local HBM staging buffer
+  L 71: ttg.barrier all
+  L 98: tt.store %t_40, %t_41, %t_31 : tensor<2048x!tt.ptr<i64>> // 2) Read staging buffer BACK from HBM & copy over NVLink
+  L100: bar.sync 0
+  L109: tt.store %t_30, %t_31 : !tt.ptr<i64>                     // 8B tail loop
+  L120: tt.store %t_29, %t_30 : !tt.ptr<i8>                      // 1B byte tail loop
+  L123: %s_23 = tt.atomic_rmw exch, release, sys, %s_15, %epoch_8 // 3) NVLink atomic exch signal
+  ```
+  Plus `halo_send_kernel.sass` shows **2 register spills** (`LDL`/`STL`).
+- **Optimization idea (P2P staging elision):** When `aboleth.put` lowers to
+  P2P and its source region is freshly written by the same kernel with no other
+  readers, rewrite the producer stores to write **directly to the remote P2P
+  destination**—eliminating the HBM staging round-trip, `ttg.barrier all`, the
+  copy loop, and the 8B/1B tail loops (and when the byte count is provably a
+  multiple of 8, elide the 1-byte tail loop even without staging elision).
