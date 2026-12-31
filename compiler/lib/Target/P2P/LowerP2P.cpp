@@ -34,6 +34,7 @@ using emit::packInlinePayload;
 using emit::pointerAddress;
 using emit::pointerFromAddress;
 using emit::store32;
+using emit::store64;
 
 void emitCopyLoop(OpBuilder &builder, Location loc, Value sourceAddress,
                   Value destinationAddress, Value bytes, std::int32_t step,
@@ -451,7 +452,7 @@ LogicalResult lowerPostPut(Operation *insertionPoint, PostPutOp op,
 }
 
 LogicalResult lowerPostSignal(Operation *insertionPoint, PostSignalOp op,
-                              bool detached) {
+                              bool detached, bool releaseStoreSignal) {
   OpBuilder builder(insertionPoint);
   Location loc = op.getLoc();
   auto signalValue = materializeSignalValue(builder, op.getSource(), op);
@@ -469,6 +470,14 @@ LogicalResult lowerPostSignal(Operation *insertionPoint, PostSignalOp op,
   if (detached && emit::hipDeviceLibrary(builder)) {
     emit::releaseStore64(builder, loc, destination->pointer, value,
                           /*firstLaneOnly=*/false);
+    return success();
+  }
+  if (releaseStoreSignal) {
+    // One-way posted release-system store: carries the exact same
+    // release/system ordering as atom.release.sys.exch without an NVLink
+    // round-trip reply or Triton's scalar-atomic bar.sync broadcast.
+    emit::releaseStore64(builder, loc, destination->pointer, value,
+                         /*firstLaneOnly=*/!detached);
     return success();
   }
   if (detached) {
@@ -490,24 +499,46 @@ LogicalResult lowerPostSignal(Operation *insertionPoint, PostSignalOp op,
 }
 
 // Register values written straight to the peer: the payload packs into 32-bit
-// little-endian words exactly as an mlx5 inline segment does, and a tail that
-// is not a whole word is written with narrower stores so no neighbouring byte
-// is touched. The destination must be four-byte aligned.
+// little-endian words (or 64-bit stores when wideInlineStores is enabled on
+// an 8-byte-aligned destination), and a tail that is not a whole word is
+// written with narrower stores so no neighbouring byte is touched. The
+// destination must be at least four-byte aligned.
 LogicalResult lowerPostInline(Operation *insertionPoint, PostInlineOp op,
-                              bool detached) {
+                              bool detached, bool wideInlineStores) {
   OpBuilder builder(insertionPoint);
   Location loc = op.getLoc();
   auto destination = materializeRemoteRegion(op.getDestination(), op);
   if (failed(destination))
     return failure();
   const std::uint64_t bytes = op.getPayloadBytes();
-  SmallVector<Value> words = packInlinePayload(
-      builder, loc, op.getValues(), static_cast<std::uint32_t>((bytes + 3) / 4));
+  bool aligned8 = false;
+  if (wideInlineStores) {
+    if (auto ptrType =
+            dyn_cast<triton::PointerType>(destination->pointer.getType())) {
+      Type elem = ptrType.getPointeeType();
+      if (elem.isIntOrFloat() && elem.getIntOrFloatBitWidth() >= 64)
+        aligned8 = true;
+    }
+  }
+  bool allI64 = aligned8 && !op.getValues().empty() &&
+                bytes == op.getValues().size() * 8 &&
+                llvm::all_of(op.getValues(), [](Value v) {
+                  return v.getType().isInteger(64);
+                });
+  SmallVector<Value> words;
+  if (!allI64)
+    words = packInlinePayload(
+        builder, loc, op.getValues(), static_cast<std::uint32_t>((bytes + 3) / 4));
   auto conditional = scf::IfOp::create(builder, loc, TypeRange{},
                                        op.getPredicate(),
                                        /*withElseRegion=*/false);
   builder.setInsertionPoint(conditional.thenYield());
   Value base = pointerAddress(builder, loc, destination->pointer);
+  if (allI64) {
+    for (auto [index, value] : llvm::enumerate(op.getValues()))
+      store64(builder, loc, base, index * 8, value, detached);
+    return success();
+  }
   auto storeNarrow = [&](std::uint64_t offset, Value word, unsigned width) {
     Value address = addressOffset(builder, loc, base, offset);
     if (!detached) {
@@ -529,9 +560,21 @@ LogicalResult lowerPostInline(Operation *insertionPoint, PostInlineOp op,
         ValueRange{address, arith::TruncIOp::create(
                                 builder, loc, builder.getI16Type(), word)});
   };
-  for (auto [index, word] : llvm::enumerate(words)) {
+  for (std::size_t index = 0; index < words.size();) {
     const std::uint64_t offset = index * 4;
     const std::uint64_t remaining = bytes - offset;
+    if (aligned8 && remaining >= 8 && index + 1 < words.size()) {
+      Value lo = emit::zeroExtend64(builder, loc, words[index]);
+      Value hi = arith::ShLIOp::create(
+          builder, loc, emit::zeroExtend64(builder, loc, words[index + 1]),
+          emit::i64Constant(builder, loc, 32));
+      Value pair = arith::OrIOp::create(builder, loc, lo, hi);
+      store64(builder, loc, base, offset, pair, detached);
+      index += 2;
+      continue;
+    }
+    Value word = words[index];
+    ++index;
     if (remaining >= 4) {
       store32(builder, loc, base, offset, word, detached);
       continue;
@@ -605,6 +648,8 @@ void LowerP2P::runOnOperation() {
   }
   const bool detachedFragment = detached;
   const std::string mode = copyMode;
+  const bool useReleaseStore = releaseStoreSignal;
+  const bool useWideInline = wideInlineStores;
   // Peer memory needs no queue: a submission is just its transfers, and
   // completion is established by the release store the signal already emits.
   auto lowerSubmission = [&](SubmitOp submission, PollOp) -> LogicalResult {
@@ -629,10 +674,11 @@ void LowerP2P::runOnOperation() {
                           lastSignal && index < *lastSignal);
     };
     auto onSignal = [&](PostSignalOp signal, std::size_t) {
-      return lowerPostSignal(submission, signal, detachedFragment);
+      return lowerPostSignal(submission, signal, detachedFragment,
+                             useReleaseStore);
     };
     auto onInline = [&](PostInlineOp put, std::size_t) {
-      return lowerPostInline(submission, put, detachedFragment);
+      return lowerPostInline(submission, put, detachedFragment, useWideInline);
     };
     return forEachTransfer(submission, onPut, onSignal, /*onNop=*/{},
                            onInline);

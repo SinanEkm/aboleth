@@ -26,7 +26,16 @@ def AbolethLowerP2PPass
            "(alignment-checked 8-byte loop), 'warp' (one-warp cooperative "
            "tensor copy with a warp-scope fence; the caller must enter "
            "with a full warp). Empty keeps the in-kernel behaviour, which "
-           "reads the ABOLETH_P2P_* environment.">
+           "reads the ABOLETH_P2P_* environment.">,
+    Option<"releaseStoreSignal", "release-store-signal", "bool",
+           /*default=*/"false",
+           "Publish P2P signals with a one-way st.release.sys.global.b64 "
+           "instead of tt.atomic_rmw exch, avoiding NVLink atomic round-trips "
+           "and per-atomic bar.sync barriers.">,
+    Option<"wideInlineStores", "wide-inline-stores", "bool",
+           /*default=*/"false",
+           "Emit 64-bit stores for 8-byte-aligned P2P inline payloads instead "
+           "of splitting them into 32-bit words.">
   ];
 }
 

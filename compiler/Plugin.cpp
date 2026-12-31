@@ -200,6 +200,17 @@ void addLowerP2P(PassManager *manager,
   }
   if (args.size() > 2)
     options.hipDeviceLibrary = args[2];
+  for (std::size_t i = 3; i < args.size(); ++i) {
+    if (args[i].empty())
+      continue;
+    if (args[i] == "release-store-signal")
+      options.releaseStoreSignal = true;
+    else if (args[i] == "wide-inline-stores")
+      options.wideInlineStores = true;
+    else
+      llvm::report_fatal_error(
+          llvm::Twine("aboleth_lower_p2p: unknown option ") + args[i]);
+  }
   manager->addPass(createAbolethLowerP2PPass(options));
 }
 
