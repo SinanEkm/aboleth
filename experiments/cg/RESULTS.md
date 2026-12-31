@@ -154,8 +154,20 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
   Serena/Bump BiCGStab at 32 GPUs); `split` remains 4–8 µs faster than
   `onekernel` on Serena and Bump because intra-node P2P is faster than
   RDMA loopback, so `ABOLETH_CG_REDUCE` stays `split` by default.
-  Section 21 collects the final side-by-side tables against the aCG
-  baseline.
+  Section 21 collects the final same-node tables against the aCG
+  baseline, and section 22 records the `vector-wqe-stores` ablation and
+  post-fix 32-GPU Nsight Systems profiles.
+- **`vector-wqe-stores` and post-fix 32-GPU profiles** (section 22,
+  2026-12-30): `ABOLETH_PASSES=+vector-wqe-stores` is flat within ±0.3 µs
+  across every CG and BiCGStab graph run on 16 and 32 GPUs (and `heart12`
+  32 GPUs) and hung twice in eager BiCGStab (`heart12` 32 GPUs, Queen 16
+  GPUs), so it stays off. Post-fix 32-GPU Nsight profiles show Aboleth
+  `split` cuts reduction kernel time by **18–28%** vs NCCL GIN (and
+  `halo_wait` from 6–17 µs to 1.4–2.5 µs), confirms SM contention is
+  already eliminated by side streams (so capping the SpMV grid is
+  unlikely to help), and identifies the **20–38 µs per-iteration
+  graph-replay gap (`GPU idle` + `cudaGraphLaunch`)** as the #1
+  remaining bottleneck on Serena and Bump.
 - **Declared reuse on the Aboleth halo send** (section 19, 2026-12-28):
   several send buffers per halo slot and `aboleth.wait(s, iteration=,
   reuse=4)`, so the send waits for completion only every fourth time.
@@ -3187,6 +3199,71 @@ faster than the fastest aCG variant at **every point from 1 to 32 GPUs**:
 Triton + NCCL GIN across all six 32-GPU points by **4.3–19.1%** (CG) and
 **2.3–14.2%** (BiCGStab) with identical bits.
 
+## 22. `vector-wqe-stores` ablation and post-fix 32-GPU profiles (2026-12-30)
+
+### `ABOLETH_PASSES=+vector-wqe-stores`
+
+Item 3 of `HANDOFF.md`'s Aboleth optimization list: 16-byte RDMA-write
+WQE stores (off by default; changes 3 of our RDMA kernels). Timed on the
+same nodes as default passes in jobs `50846347` (16 GPUs) and `50844175`
+(32 GPUs, including `heart12`), graph versions, µs per iteration,
+default / `+vector-wqe-stores`:
+
+| Benchmark | GPUs | Aboleth `split` | Aboleth `onekernel` |
+|---|---:|---|---|
+| CG Serena | 16 / 32 | 74.3 / 74.5 · 66.8 / 67.0 | 80.5 / 80.2 · 71.8 / 71.9 |
+| CG Bump_2911 | 16 / 32 | 112.5 / 112.4 · 87.2 / 87.4 | 111.4 / 111.3 · 93.2 / 93.2 |
+| CG Queen_4147 | 16 / 32 | 222.8 / 223.1 · 125.9 / 126.1 | 222.8 / 222.9 · 125.2 / 125.5 |
+| BiCGStab Serena | 16 / 32 | 166.8 / 165.5 · 138.7 / 139.2 | 170.2 / 171.2 · 147.9 / 147.3 |
+| BiCGStab Bump_2911 | 16 / 32 | 235.1 / 234.5 · 181.7 / 181.7 | 233.4 / 233.3 · 198.0 / 199.1 |
+| BiCGStab Queen_4147 | 16 / 32 | 460.8 / 462.1 · 267.8 / 267.8 | 459.0 / 459.0 · 268.1 / 267.5 |
+| BiCGStab `heart12` | 32 | 1969.3 / 1969.6 | — |
+
+- **No measurable gain:** every completed graph pair matches bit-for-bit
+  and differs by ±0.3 µs (noise), except a 1.3 µs fluctuation on Serena
+  16-GPU BiCGStab.
+- **Reliability issue in eager BiCGStab:** `triton-bicgstab-aboleth-wqe-rr`
+  hung twice after peer setup — on `heart12` at 32 GPUs (step
+  `50844175.92`, >15 min) and on `Queen_4147` at 16 GPUs (step
+  `50846347.57`, >6.5 min) — whereas default passes never hung across all
+  runs. `vector-wqe-stores` therefore stays **off**.
+
+### Post-fix 32-GPU Nsight Systems profiles
+
+Node-level CUDA-graph traces (`--cuda-graph-trace=node`, 500 iterations,
+399 middle iterations kept, job `50844175`, analysed with
+`profiling/pipelined_profile.py` and `profiling/bicgstab_profile.py`),
+mean per iteration across all 32 ranks (µs):
+
+| Benchmark | Metric | NCCL GIN | Aboleth `split` | Aboleth `onekernel` |
+|---|---|---:|---:|---:|
+| **CG Serena** | wall / `GPU idle` / `allreduce` | 102.4 / 26.3 / 60.0 | **89.0** / 29.7 / **43.1** (-28%) | 90.6 / 27.7 / 46.8 (-22%) |
+| **CG Bump** | wall / `GPU idle` / `allreduce` | 122.9 / 25.4 / 78.1 | **109.2** / 28.5 / **61.1** (-22%) | 112.7 / 26.8 / 67.3 (-14%) |
+| **CG Queen** | wall / `GPU idle` / `allreduce` | 136.9 / 14.2 / 90.0 | 139.1 / 20.7 / **87.1** (-3%) | 137.7 / 18.9 / 87.9 (-2%) |
+| **BiCGStab Serena** | wall / `GPU idle` / `allreduce` | 176.7 / 31.3 / 121.2 | **160.8** / 38.0 / **94.6** (-22%) | 165.5 / 35.5 / 103.0 (-15%) |
+| **BiCGStab Bump** | wall / `GPU idle` / `allreduce` | 224.3 / 31.7 / 160.1 | **205.2** / 38.4 / **130.2** (-19%) | 216.5 / 35.9 / 146.6 (-8%) |
+| **BiCGStab Queen** | wall / `GPU idle` / `allreduce` | 278.9 / 22.3 / 189.3 | **270.2** / 22.5 / **154.5** (-18%) | 274.3 / 25.6 / 174.6 (-8%) |
+
+- **Where Aboleth wins:** Reduction kernel time is **18–28% shorter**
+  than NCCL GIN on Serena and Bump (and 18% shorter on Queen BiCGStab),
+  and `halo_wait_kernel` drops from **6–17 µs** (NCCL GIN) to
+  **1.4–2.5 µs** (Aboleth).
+- **SM contention is already gone:** In the rank-0 timelines,
+  `reduce_leaders_kernel` starts within ~1–4 µs of `reduce_gather_kernel`
+  *while* `spmv_dot_kernel` is running — it is no longer waiting for SpMV
+  to finish. Capping the SpMV grid (`HANDOFF.md` item 6) is therefore
+  unlikely to help.
+- **Next bottleneck — the inter-graph replay gap:** On Serena and Bump,
+  `GPU idle` is **28.5–29.7 µs** on CG (33% of Serena's traced wall) and
+  **38.0–38.4 µs** on BiCGStab, dominated by the end-of-iteration check
+  memcpy, host poll and `cudaGraphLaunch` (**19–20 µs** CG, **27–28 µs**
+  BiCGStab for `split`, vs 15 / 21 µs for NCCL GIN because `split` has
+  more graph nodes). Multi-iteration graph unrolling (checking
+  convergence every *k* iterations) or a persistent kernel directly
+  targets this 20–38 µs gap; a true mixed-transport single kernel (P2P +
+  RDMA in one kernel) would trim both the intra-reduction stage gaps and
+  the ~4–6 µs extra graph-launch node overhead.
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -3207,7 +3284,8 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
 | Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/`; 2-/3-stream comparison (2026-12-09): `results/<m>/np{1,4,16,32}/{acg-2s,acgpcg-2s,acgpcg-3s}.log`, `acg-2s-x.mtx`, `triton-pipelined-graph-c/`, jobs `49914248`, `49914726`, `49915362`, `49916494`; profiles in `results/<m>/np{4,16,32}/profile-pipelined/` and copied to `~/matrices/<m>/profile-pipelined/np{4,16,32}/` (np32 without the SQLite exports) |
 | aCG's CUDA-graph BiCGStab (section 15) | MareNostrum 5 home `/home/koc/koc037305`: binary and source in `acg-graph-new/`, outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr[-graph]-{2s,3s}.log`; `check-*.log` at 16 GPUs for Serena), job logs in `cg-logs/` (`50224208`, `50224453`, `50224656`, `50224876`, `50225118`; profiles `50408775`, `50409680`, `50410076`, with `summary.txt` in `cg-results/<m>/np{4,16,32}/bicgstab/profile/`, traces deleted on MN5, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{4,16,32}/profile/`). The Triton numbers and the profiles are the 2026-12-10 jobs' in scratch `results/<m>/np{1,4,16,32}/bicgstab/` (`49953210`, `49953540`, `49953925`, `49954261`; profiles `49954660`, `49955398`, `49960205`; traces deleted on MN5, `summary.txt` kept; logs, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`); the new aCG logs also copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{1,4,16,32}/` |
-| Aboleth reduction fixes & one-kernel (sections 20–21) | MareNostrum 5 project folder: `cg-results/audit-before-after/np{16,32}/` (code copy `cg-fixed/` vs `cg-reuse/`; jobs `50803380` on 16 GPUs, `50803867` on 32 GPUs, logs `cg-logs/audit-np{16,32}-{50803380,50803867}.out`) |
+| Same-node aCG vs Aboleth, `vector-wqe-stores` & 32-GPU profiles (sections 21–22) | MareNostrum 5 project folder: `cg-results/quick-exp/np{16,32}/` (`cg/`, `bicgstab/`, 32-GPU `profile/summary.txt` + rank-0 `.nsys-rep`, and `np32/heart12/`; jobs `50846347` on 16 GPUs, `50844175` on 32 GPUs, logs `cg-logs/quick-np{16,32}-{50846347,50844175}.out`) |
+| Aboleth reduction fixes & one-kernel (section 20) | MareNostrum 5 project folder: `cg-results/audit-before-after/np{16,32}/` (code copy `cg-fixed/` vs `cg-reuse/`; jobs `50803380` on 16 GPUs, `50803867` on 32 GPUs, logs `cg-logs/audit-np{16,32}-{50803380,50803867}.out`) |
 | Aboleth declared reuse (section 19) | MareNostrum 5 project folder: `cg-results/<m>/np{16,32}/bicgstab-reuse/` and `aboleth-reuse/` (code copy `cg-reuse/`; jobs `50753140`, `50753599`, `50753866`, `50754241`, logs in `cg-logs/`); logs copied to `~/matrices/<m>/aboleth/{bicgstab,aboleth}-reuse/np{16,32}/` and `~/matrices/aboleth-logs/` |
 | Aboleth side streams (section 18) | MareNostrum 5 project folder: `cg-results/<m>/np{16,32}/bicgstab-streams2/` and `aboleth-streams2/` (corrected fix; `profile/` with `summary.txt` at 32 GPUs), `*-streams/` (first fix, superseded), `bicgstab/profile/summary-aboleth.txt` (NCCL GIN against Aboleth, jobs `50735361`, `50736618`); job logs in `cg-logs/`; logs, summaries and rank-0 traces copied to `~/matrices/<m>/aboleth/{bicgstab,aboleth}-streams{,2}/np{16,32}/` and `~/matrices/<m>/aboleth/bicgstab/np{16,32}/profile/` |
 | Aboleth Tier 2 (section 17) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: Aboleth build in `aboleth/` (logs in `aboleth/logs/`), CG outputs in `cg-results/<m>/np{1,4,16,32}/aboleth/`, BiCGStab outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`triton-bicgstab[-aboleth]-rr[-graph]/` and `.log`, `spmv-configs-rr.json`), job logs in `cg-logs/` (check `50585633`; CG `50587698`, `50585716`, `50586015`, `50587037`; BiCGStab `50643401`, `50642280`, `50642659`, `50642929`); logs and results (no x) copied to `~/matrices/<m>/aboleth/{cg,bicgstab}/np{1,4,16,32}/`, job logs to `~/matrices/aboleth-logs/` |
