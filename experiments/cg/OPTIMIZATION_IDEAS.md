@@ -422,14 +422,26 @@ findings** directly corroborated by the 16-GPU Nsight Systems timelines:
 
 ---
 
-## 10. P2P `aboleth.signal` emits `tt.atomic_rmw exch, release, sys` (+ `bar.sync`) and splits inline stores into `i32`
+## 10. [IMPLEMENTED] P2P `aboleth.signal` emits `tt.atomic_rmw exch, release, sys` (+ `bar.sync`) and splits inline stores into `i32`
 
-- **Evidence:** In 16- and 32-GPU Nsight Systems timelines (`RESULTS.md`
+- **Status:** **Implemented and verified** (`p2p-release-store` + `p2p-wide-inline`,
+  enabled by default in `AbolethLowerP2PPass` and `python/aboleth/compiler.py`).
+  Full write-up, memory-model proof, ablations, and SVG figures in
+  [`optimizations/01_p2p_release_store_and_wide_inline.md`](optimizations/01_p2p_release_store_and_wide_inline.md).
+- **Measured results (MareNostrum 5 H100, 100% bitwise `SAME`):**
+  - `sm_90a` scorecard (`allreduce2_broadcast_kernel`): `atm: 3 → 0`,
+    `bar: 3 → 0`, `stS: 0 → 3`, `stW: 13 → 7`.
+  - Per-kernel speedup (32 H100s, Serena): `allreduce2_broadcast_kernel`
+    `-19.1%` (`8.22 → 6.65 µs`), `reduce_broadcast_kernel` `-15.2%`
+    (`8.90 → 7.55 µs`), `allreduce2_gather_kernel` `-15.3%` (`3.85 → 3.26 µs`),
+    P2P `halo_send_kernel` `-22.1%` (`6.8 → 5.3 µs`).
+  - Wall-time speedup (32 H100s, same nodes): CG Serena `-1.93%` (`-1.46 µs/it`),
+    BiCGStab Serena `-1.80%` (`-2.83 µs/it`), CG Bump `-1.25%` (`-1.18 µs/it`).
+- **Original evidence:** In 16- and 32-GPU Nsight Systems timelines (`RESULTS.md`
   section 22), intra-node NVLink `allreduce2_broadcast_kernel` /
-  `reduce_broadcast_kernel` takes **8.7–13.4 µs** per call (**25.5 µs/iter**
-  on Bump BiCGStab) just to send 2–3 doubles to 3 same-node peers (vs ~1.5 µs
-  NVLink store floor).
-- **Finding in Lowered TTIR (`allreduce2_broadcast_kernel.ttir`):**
+  `reduce_broadcast_kernel` took **8.7–13.4 µs** per call (**25.5 µs/iter**
+  on Bump BiCGStab) just to send 2–3 doubles to 3 same-node peers.
+- **Original finding in Lowered TTIR (`allreduce2_broadcast_kernel.ttir`):**
   ```mlir
   // Repeated 3x (once per local NVLink peer):
   tt.store %t_11, %t_5 : !tt.ptr<i32>       // 2 doubles split into 4x 32-bit stores!
@@ -438,13 +450,6 @@ findings** directly corroborated by the 16-GPU Nsight Systems timelines:
   tt.store %t_14, %t_10 : !tt.ptr<i32>
   %s_15 = tt.atomic_rmw exch, release, sys, %s, %use_1 : (!tt.ptr<i64>, i64) -> i64
   ```
-  Every P2P `aboleth.signal` lowers to an NVLink `atomic_rmw exch, release, sys`
-  (an atomic RMW returning the old value, which Triton wraps in a `bar.sync 0`
-  per peer—3 atomics and 3 barriers per broadcast!), and each 16-byte
-  `put_inline` is split into 4× `i32` stores.
-- **Optimization idea:** Lower P2P `aboleth.signal` to a plain non-atomic
-  `st.release.sys.global.b64` (zero return value, zero `bar.sync`) and pack
-  inline P2P payload writes as 64-/128-bit vector stores.
 
 ---
 
@@ -471,3 +476,22 @@ findings** directly corroborated by the 16-GPU Nsight Systems timelines:
   destination**—eliminating the HBM staging round-trip, `ttg.barrier all`, the
   copy loop, and the 8B/1B tail loops (and when the byte count is provably a
   multiple of 8, elide the 1-byte tail loop even without staging elision).
+
+---
+
+## 12. Shared system fence across multi-peer P2P fan-out broadcasts (follow-up to #10)
+
+- **Evidence:** After Optimization #01 (`p2p-release-store` + `p2p-wide-inline`),
+  32-GPU H100 Nsight Systems timelines (`job 50890360`, Serena) show that even
+  on a completely idle GPU (SpMV already finished 23 µs earlier),
+  `allreduce2_broadcast_kernel` still takes **6.65 µs** (`reduce_broadcast_kernel`
+  takes **7.55 µs**) to write 16 bytes + a flag to 3 local NVLink peers.
+- **Root cause:** The broadcast loop executes `put_inline(peer); st.release.sys(peer)`
+  separately for each of the 3 peers, triggering **3 sequential system-scope
+  release flushes** (`st.release.sys.global.L1::no_allocate.b64`) back-to-back.
+- **Optimization idea:** When a submission or consecutive unrolled P2P
+  submissions target distinct peers with independent payloads, hoist all
+  `put_inline` payload stores before **one shared `fence.acq_rel.sys`** (or
+  `fence.release.sys` on `sm_90+`) and emit all 3 flag publications as
+  `st.relaxed.sys.global.L1::no_allocate.b64` — reducing 3 system-scope memory
+  drains to 1.
