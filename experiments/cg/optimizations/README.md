@@ -1,0 +1,26 @@
+# Implemented Aboleth Compiler Optimizations
+
+This directory documents every compiler optimization implemented and evaluated
+for our multi-GPU Krylov solver workloads (pipelined CG and pipelined BiCGStab
+with Aboleth Tier-2 communication). Each document is written to be directly
+reusable for papers and presentations: it records the profiling evidence that
+motivated the pass, the compiler IR / PTX root cause, the memory-model
+correctness proof, the exact C++/MLIR/Python implementation, reproducible
+before/after benchmarks, ablation studies, and vector SVG figures.
+
+## Index
+
+| # | Optimization | Pass / Switches | Target | Headline Kernel Gain | Headline Wall-Time Gain (32 H100s) | Write-up & Figures |
+|---|---|---|---|---|---|---|
+| 01 | **P2P Release-Store Signal & Wide Inline Stores** | `p2p-release-store`, `p2p-wide-inline` (enabled by default in `AbolethLowerP2PPass`) | CUDA NVLink P2P (`LowerP2P.cpp`) | **-15% to -22%** on P2P `broadcast`, `gather`, and `halo_send` kernels | **-1.93%** CG Serena (`-1.46 µs/it`), **-1.80%** BiCGStab Serena (`-2.83 µs/it`), **-1.25%** CG Bump (`-1.18 µs/it`), 100% bitwise `SAME` | [01_p2p_release_store_and_wide_inline.md](01_p2p_release_store_and_wide_inline.md) · [protocol SVG](figures/01_p2p_protocol_before_after.svg) · [results SVG](figures/01_p2p_h100_results.svg) |
+
+## Structure & Conventions
+
+- **`NN_<short_name>.md`** — Self-contained technical write-up for optimization
+  `NN` (Motivation, Root Cause & Correctness, Before/After IR & PTX, Compiler
+  Implementation, Experimental Evaluation & Ablation, Follow-up).
+- **`figures/NN_*.svg`** — Vector SVG figures (embedded in the Markdown and
+  directly importable into LaTeX/Inkscape/Keynote/PowerPoint) plus their
+  reproducible Python generator (`figures/generate_NN_figures.py`).
+- **Backlog of unimplemented ideas:** See [`../OPTIMIZATION_IDEAS.md`](../OPTIMIZATION_IDEAS.md).
+- **IR/PTX/SASS inspection tools:** See [`../ir_analysis/README.md`](../ir_analysis/README.md).

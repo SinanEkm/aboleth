@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 560" width="1080" height="560">
+  <defs>
+    <style>
+      .title { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 19px; font-weight: 700; fill: #111827; }
+      .subtitle { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 13px; fill: #4b5563; }
+      .sec-before { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 15px; font-weight: 700; fill: #991b1b; }
+      .sec-after { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 15px; font-weight: 700; fill: #065f46; }
+      .label { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #1f2937; }
+      .small { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 11px; fill: #374151; }
+      .code { font-family: 'DejaVu Sans Mono', monospace; font-size: 10.5px; fill: #111827; }
+      .badge-red { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .badge-green { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 11px; font-weight: 700; fill: #ffffff; }
+      .pill { font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
+    </style>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#6b7280"/>
+    </marker>
+  </defs>
+
+  <rect width="1080" height="560" fill="#ffffff" rx="10"/>
+
+  <!-- Header -->
+  <text x="32" y="36" class="title">Optimization #01: P2P Broadcast Lowering (Leader GPU 0 → 3 NVLink Peers)</text>
+  <text x="32" y="56" class="subtitle">Replacing NVLink atomic RMW exchanges + per-peer bar.sync and 32-bit inline payload splits with one-way st.release.sys + 64-bit stores</text>
+
+  <!-- ==================== BEFORE PANEL ==================== -->
+  <rect x="24" y="74" width="1032" height="222" rx="10" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.5"/>
+  <text x="42" y="100" class="sec-before">BEFORE (-p2p-release-store,-p2p-wide-inline) — Serialized NVLink round-trips + 3× bar.sync + 12× i32 stores</text>
+
+  <!-- Leader box BEFORE -->
+  <rect x="42" y="114" width="130" height="114" rx="8" fill="#ffffff" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="107" y="138" text-anchor="middle" class="label">Node Leader</text>
+  <text x="107" y="155" text-anchor="middle" class="small">GPU 0 (1 warp)</text>
+  <text x="107" y="176" text-anchor="middle" class="code">put_inline(2×f64)</text>
+  <text x="107" y="192" text-anchor="middle" class="code">signal(epoch)</text>
+  <text x="107" y="213" text-anchor="middle" class="small" fill="#991b1b">for peer in (1,2,3)</text>
+
+  <!-- Peer 1 sequence BEFORE -->
+  <rect x="196" y="114" width="256" height="114" rx="7" fill="#ffffff" stroke="#f87171" stroke-width="1.2"/>
+  <text x="208" y="132" class="label" fill="#991b1b">Peer 1 (GPU 1)</text>
+  <rect x="208" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="234" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="264" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="290" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="320" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="346" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="376" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="402" y="155" text-anchor="middle" class="pill">st.b32</text>
+
+  <rect x="208" y="168" width="144" height="24" rx="4" fill="#dc2626"/>
+  <text x="280" y="184" text-anchor="middle" class="pill">atom.release.sys.exch</text>
+  <rect x="358" y="168" width="84" height="24" rx="4" fill="#7f1d1d"/>
+  <text x="400" y="184" text-anchor="middle" class="pill">bar.sync 0</text>
+  <text x="208" y="208" class="small" fill="#991b1b">Stalls for NVLink reply + smem bcast</text>
+  <text x="208" y="221" class="small" fill="#6b7280">Old flag value discarded!</text>
+
+  <!-- Arrow 1->2 -->
+  <line x1="452" y1="171" x2="474" y2="171" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)"/>
+
+  <!-- Peer 2 sequence BEFORE -->
+  <rect x="478" y="114" width="256" height="114" rx="7" fill="#ffffff" stroke="#f87171" stroke-width="1.2"/>
+  <text x="490" y="132" class="label" fill="#991b1b">Peer 2 (GPU 2)</text>
+  <rect x="490" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="516" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="546" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="572" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="602" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="628" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="658" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="684" y="155" text-anchor="middle" class="pill">st.b32</text>
+
+  <rect x="490" y="168" width="144" height="24" rx="4" fill="#dc2626"/>
+  <text x="562" y="184" text-anchor="middle" class="pill">atom.release.sys.exch</text>
+  <rect x="640" y="168" width="84" height="24" rx="4" fill="#7f1d1d"/>
+  <text x="682" y="184" text-anchor="middle" class="pill">bar.sync 0</text>
+  <text x="490" y="208" class="small" fill="#991b1b">Waits for Peer 1 reply before starting</text>
+  <text x="490" y="221" class="small" fill="#6b7280">2nd NVLink round-trip + CTA barrier</text>
+
+  <!-- Arrow 2->3 -->
+  <line x1="734" y1="171" x2="756" y2="171" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)"/>
+
+  <!-- Peer 3 sequence BEFORE -->
+  <rect x="760" y="114" width="276" height="114" rx="7" fill="#ffffff" stroke="#f87171" stroke-width="1.2"/>
+  <text x="772" y="132" class="label" fill="#991b1b">Peer 3 (GPU 3)</text>
+  <rect x="772" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="798" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="828" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="854" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="884" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="910" y="155" text-anchor="middle" class="pill">st.b32</text>
+  <rect x="940" y="140" width="52" height="22" rx="4" fill="#f97316"/>
+  <text x="966" y="155" text-anchor="middle" class="pill">st.b32</text>
+
+  <rect x="772" y="168" width="144" height="24" rx="4" fill="#dc2626"/>
+  <text x="844" y="184" text-anchor="middle" class="pill">atom.release.sys.exch</text>
+  <rect x="922" y="168" width="84" height="24" rx="4" fill="#7f1d1d"/>
+  <text x="964" y="184" text-anchor="middle" class="pill">bar.sync 0</text>
+  <text x="772" y="208" class="small" fill="#991b1b">3rd NVLink round-trip + CTA barrier</text>
+  <text x="772" y="221" class="small" fill="#6b7280">Total: 12× st.b32 + 3× atom + 3× bar</text>
+
+  <!-- Summary bar BEFORE -->
+  <rect x="42" y="242" width="994" height="40" rx="6" fill="#fee2e2" stroke="#fca5a5"/>
+  <text x="58" y="267" class="code" fill="#7f1d1d">H100 sm_90a scorecard (allreduce2_broadcast_kernel):  atom.* = 3   |   bar.sync = 3   |   st.release.sys = 0   |   scalar stores = 13</text>
+  <rect x="858" y="250" width="166" height="24" rx="12" fill="#dc2626"/>
+  <text x="941" y="266" text-anchor="middle" class="badge-red">8.22 – 8.90 µs / call</text>
+
+  <!-- ==================== AFTER PANEL ==================== -->
+  <rect x="24" y="314" width="1032" height="222" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="42" y="340" class="sec-after">AFTER (+p2p-release-store,+p2p-wide-inline) — One-way posted st.release.sys + 0 barriers + 6× i64 stores</text>
+
+  <!-- Leader box AFTER -->
+  <rect x="42" y="354" width="130" height="114" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.5"/>
+  <text x="107" y="378" text-anchor="middle" class="label">Node Leader</text>
+  <text x="107" y="395" text-anchor="middle" class="small">GPU 0 (lane 0)</text>
+  <text x="107" y="416" text-anchor="middle" class="code">store64 (×2)</text>
+  <text x="107" y="432" text-anchor="middle" class="code">releaseStore64</text>
+  <text x="107" y="453" text-anchor="middle" class="small" fill="#065f46">same thread order</text>
+
+  <!-- Peer 1 AFTER -->
+  <rect x="196" y="354" width="246" height="114" rx="7" fill="#ffffff" stroke="#34d399" stroke-width="1.2"/>
+  <text x="208" y="372" class="label" fill="#065f46">Peer 1 (GPU 1)</text>
+  <rect x="208" y="382" width="104" height="22" rx="4" fill="#0284c7"/>
+  <text x="260" y="397" text-anchor="middle" class="pill">st.global.b64</text>
+  <rect x="318" y="382" width="104" height="22" rx="4" fill="#0284c7"/>
+  <text x="370" y="397" text-anchor="middle" class="pill">st.global.b64</text>
+  <rect x="208" y="410" width="214" height="24" rx="4" fill="#059669"/>
+  <text x="315" y="426" text-anchor="middle" class="pill">@first st.release.sys.global.b64</text>
+  <text x="208" y="450" class="small" fill="#065f46">Posted fire-and-forget (no reply)</text>
+  <text x="208" y="462" class="small" fill="#6b7280">Zero bar.sync, zero smem traffic</text>
+
+  <!-- Arrow 1->2 AFTER -->
+  <line x1="442" y1="411" x2="464" y2="411" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)"/>
+
+  <!-- Peer 2 AFTER -->
+  <rect x="468" y="354" width="246" height="114" rx="7" fill="#ffffff" stroke="#34d399" stroke-width="1.2"/>
+  <text x="480" y="372" class="label" fill="#065f46">Peer 2 (GPU 2)</text>
+  <rect x="480" y="382" width="104" height="22" rx="4" fill="#0284c7"/>
+  <text x="532" y="397" text-anchor="middle" class="pill">st.global.b64</text>
+  <rect x="590" y="382" width="104" height="22" rx="4" fill="#0284c7"/>
+  <text x="642" y="397" text-anchor="middle" class="pill">st.global.b64</text>
+  <rect x="480" y="410" width="214" height="24" rx="4" fill="#059669"/>
+  <text x="587" y="426" text-anchor="middle" class="pill">@first st.release.sys.global.b64</text>
+  <text x="480" y="450" class="small" fill="#065f46">Exact PTX release-acquire ordering</text>
+  <text x="480" y="462" class="small" fill="#6b7280">Paired with peer ld.acquire.sys</text>
+
+  <!-- Arrow 2->3 AFTER -->
+  <line x1="714" y1="411" x2="736" y2="411" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)"/>
+
+  <!-- Peer 3 AFTER -->
+  <rect x="740" y="354" width="296" height="114" rx="7" fill="#ffffff" stroke="#34d399" stroke-width="1.2"/>
+  <text x="752" y="372" class="label" fill="#065f46">Peer 3 (GPU 3)</text>
+  <rect x="752" y="382" width="104" height="22" rx="4" fill="#0284c7"/>
+  <text x="804" y="397" text-anchor="middle" class="pill">st.global.b64</text>
+  <rect x="862" y="382" width="104" height="22" rx="4" fill="#0284c7"/>
+  <text x="914" y="397" text-anchor="middle" class="pill">st.global.b64</text>
+  <rect x="752" y="410" width="214" height="24" rx="4" fill="#059669"/>
+  <text x="859" y="426" text-anchor="middle" class="pill">@first st.release.sys.global.b64</text>
+  <text x="752" y="450" class="small" fill="#065f46">2× fewer payload stores (6 vs 12)</text>
+  <text x="752" y="462" class="small" fill="#6b7280">Safe fallback to i32 on unaligned ptrs</text>
+
+  <!-- Summary bar AFTER -->
+  <rect x="42" y="482" width="994" height="40" rx="6" fill="#d1fae5" stroke="#6ee7b7"/>
+  <text x="58" y="507" class="code" fill="#064e3b">H100 sm_90a scorecard (allreduce2_broadcast_kernel):  atom.* = 0   |   bar.sync = 0   |   st.release.sys = 3   |   scalar stores = 7</text>
+  <rect x="838" y="490" width="186" height="24" rx="12" fill="#059669"/>
+  <text x="931" y="506" text-anchor="middle" class="badge-green">6.65 – 7.55 µs (-15% to -20%)</text>
+</svg>
