@@ -461,6 +461,10 @@ Already tried (fix 1 of section 17's profile): the Aboleth launches on
 their own highest-priority streams (`cg_pipelined_aboleth.SideStreams`,
 cross-node halo part first; `ABOLETH_CG_STREAMS=0` turns it off).
 
+Additional workload-specific compiler optimization ideas derived from
+sections 20 and 22's measurements and traces are collected in
+`OPTIMIZATION_IDEAS.md`.
+
 ## Gotchas learned so far
 
 - Background wait loops of the form `while pgrep -f …` match their own
