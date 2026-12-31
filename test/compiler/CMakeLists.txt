@@ -377,6 +377,9 @@ aboleth_add_ir_test(ir.lower-p2p.release-store
 aboleth_add_ir_test(ir.lower-p2p.elide-staging
   FILE lower-p2p-elide-staging.mlir
   PASSES form-batches order-producers "lower-p2p=,,,release-store-signal,wide-inline-stores,elide-staging")
+aboleth_add_ir_test(ir.lower-p2p.shared-fence
+  FILE lower-p2p-shared-fence.mlir
+  PASSES form-batches "lower-p2p=,,,release-store-signal,wide-inline-stores,elide-staging,shared-fence")
 aboleth_add_ir_test(ir.lower-p2p.detached
   FILE lower-p2p-detached.mlir PASSES form-batches "lower-p2p=,detached"
   CHECK_PREFIX WIDE)
