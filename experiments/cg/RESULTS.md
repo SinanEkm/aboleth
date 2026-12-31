@@ -3138,16 +3138,13 @@ run in the same jobs `50803380` and `50803867`):
 
 ## 21. Final comparison: aCG baseline vs latest Triton (NCCL GIN and Aboleth)
 
-MareNostrum 5 H100s, µs per iteration. For 1 and 4 GPUs (single node, no
-inter-node RDMA), all columns come from the same-node jobs of section 17.
-For 16 and 32 GPUs, the NCCL GIN, Aboleth `split` (three launches,
-default) and Aboleth `onekernel` (`ABOLETH_CG_REDUCE=rdma`) columns come
-from the same-node runs in section 20 (jobs `50803380` and `50803867`),
-while the aCG baseline columns come from section 17's jobs (`50586015`,
-`50587037` for CG; `50642659`, `50642929` for BiCGStab) on different node
-allocations (so ratios against aCG at 16–32 GPUs carry ~10% cross-job
-node-set variance; ratios between NCCL GIN and Aboleth are exact
-same-node comparisons).
+MareNostrum 5 H100s, µs per iteration. Every row is a **same-node**
+comparison on one job allocation (with shared SpMV tuning across all
+Triton/Aboleth runs): 1 and 4 GPUs from section 17's single-node jobs
+(`50587698`, `50585716` for CG; `50643401`, `50642280` for BiCGStab),
+and 16 and 32 GPUs from the combined same-node jobs of 2026-12-30
+(`50846347` on 4 nodes, `50844175` on 8 nodes; all Triton and Aboleth
+runs give identical bits).
 
 ### Pipelined CG (10,000 iterations, CUDA graphs for Triton)
 
@@ -3155,16 +3152,16 @@ same-node comparisons).
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Serena | 1 | 692.1 | 785.3 | 686.7 | **686.4** | — | 0.99× | 1.00× |
 | Serena | 4 | 195.9 | 264.0 | 193.7 | **191.8** | — | 0.98× | 0.99× |
-| Serena | 16 | 114.6 | 141.6 | 89.5 | **77.5** | 81.9 | **0.68×** | **0.87×** |
-| Serena | 32 | 108.7 | 136.5 | 85.0 | **71.0** | 75.5 | **0.65×** | **0.84×** |
+| Serena | 16 | 113.6 | 137.8 | 84.5 | **74.3** | 80.5 | **0.65×** | **0.88×** |
+| Serena | 32 | 106.4 | 137.2 | 82.6 | **66.8** | 71.8 | **0.63×** | **0.81×** |
 | Bump_2911 | 1 | 1402.3 | 1564.4 | **1350.2** | 1350.3 | — | 0.96× | 1.00× |
 | Bump_2911 | 4 | 366.1 | 447.7 | 363.3 | **361.5** | — | 0.99× | 1.00× |
-| Bump_2911 | 16 | 149.1 | 183.6 | 114.6 | **110.2** | 110.3 | **0.74×** | **0.96×** |
-| Bump_2911 | 32 | 125.6 | 152.3 | 107.5 | **91.5** | 97.9 | **0.73×** | **0.85×** |
+| Bump_2911 | 16 | 148.1 | 183.4 | 115.1 | 112.5 | **111.4** | **0.76×** | **0.98×** |
+| Bump_2911 | 32 | 121.8 | 153.7 | 104.6 | **87.2** | 93.2 | **0.72×** | **0.83×** |
 | Queen_4147 | 1 | 3153.4 | 3370.5 | **3117.1** | **3117.1** | — | 0.99× | 1.00× |
 | Queen_4147 | 4 | 812.0 | 906.7 | 794.8 | **793.5** | — | 0.98× | 1.00× |
-| Queen_4147 | 16 | 246.1 | 290.3 | 224.6 | 223.2 | **222.3** | **0.91×** | 0.99× |
-| Queen_4147 | 32 | 172.7 | 194.9 | 132.4 | 126.2 | **126.0** | **0.73×** | **0.95×** |
+| Queen_4147 | 16 | 245.1 | 293.4 | 226.4 | **222.8** | **222.8** | **0.91×** | **0.98×** |
+| Queen_4147 | 32 | 169.0 | 196.2 | 131.5 | 125.9 | **125.2** | **0.74×** | **0.96×** |
 
 ### Pipelined BiCGStab `-rr` (1,000 iterations, eager / graph)
 
@@ -3172,22 +3169,23 @@ same-node comparisons).
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Serena | 1 | 1456 / 1458 | 1434 / 1435 | 1367 / **1362** | 1368 / 1363 | — | 0.95× | 1.00× |
 | Serena | 4 | 432 / 434 | 417 / 402 | 465 / 392 | 521 / **387** | — | 0.96× | 0.99× |
-| Serena | 16 | 234 / 188 | 272 / 184 | 301.4 / 167.0 | 939.3 / **162.2** | 796.7 / 166.5 | **0.88×** | **0.97×** |
-| Serena | 32 | 228 / 205 | 261 / 193 | 300.5 / 163.5 | 915.0 / **147.2** | 815.5 / 155.4 | **0.76×** | **0.90×** |
+| Serena | 16 | 236.4 / 196.5 | 274.8 / 184.0 | 333.3 / **166.7** | 948.0 / 166.8 | 790.5 / 170.2 | **0.91×** | 1.00× |
+| Serena | 32 | 218.8 / 189.3 | 252.7 / 181.8 | 335.5 / 161.7 | 1012.2 / **138.7** | 838.2 / 147.9 | **0.76×** | **0.86×** |
 | Bump_2911 | 1 | 2946 / 2949 | 2927 / 2924 | 2664 / **2660** | 2666 / 2661 | — | 0.91× | 1.00× |
 | Bump_2911 | 4 | 781 / 764 | 758 / 747 | 778 / 726 | 850 / **723** | — | 0.97× | 1.00× |
-| Bump_2911 | 16 | 323 / 278 | 364 / 251 | 324.3 / 237.7 | 906.4 / **232.9** | 786.0 / 233.2 | **0.93×** | **0.98×** |
-| Bump_2911 | 32 | 277 / 217 | 312 / 208 | 323.3 / 213.9 | 924.4 / **190.1** | 787.7 / 206.8 | **0.91×** | **0.89×** |
+| Bump_2911 | 16 | 334.7 / 273.0 | 362.6 / 251.6 | 331.4 / 234.7 | 958.8 / 235.1 | 758.6 / **233.4** | **0.93×** | 1.00× |
+| Bump_2911 | 32 | 256.1 / 209.8 | 296.8 / 203.5 | 341.2 / 205.6 | 979.2 / **181.7** | 833.2 / 198.0 | **0.89×** | **0.88×** |
 | Queen_4147 | 1 | 6569 / 6566 | 6544 / 6544 | 6247 / **6243** | 6249 / 6244 | — | 0.95× | 1.00× |
 | Queen_4147 | 4 | 1685 / 1697 | 1663 / 1662 | 1646 / 1609 | 1726 / **1607** | — | 0.97× | 1.00× |
-| Queen_4147 | 16 | 564 / 506 | 592 / 473 | 572.6 / 460.3 | 909.4 / 461.6 | 769.0 / **459.3** | **0.98×** | 1.00× |
-| Queen_4147 | 32 | 379 / 309 | 421 / 283 | 358.7 / 273.8 | 921.0 / 268.7 | 802.8 / **268.1** | **0.95×** | **0.98×** |
+| Queen_4147 | 16 | 572.9 / 505.7 | 601.2 / 471.4 | 577.4 / 459.7 | 936.5 / 460.8 | 772.9 / **459.0** | **0.98×** | 1.00× |
+| Queen_4147 | 32 | 374.8 / 308.7 | 413.9 / 286.4 | 357.3 / 274.0 | 954.4 / **267.8** | 801.8 / 268.1 | **0.94×** | **0.98×** |
 
-With CUDA graphs, Triton + Aboleth `split` is faster than the fastest aCG
-variant at **every point from 1 to 32 GPUs**: **27–35% faster** on
-pipelined CG and **5–24% faster** on pipelined BiCGStab `-rr` at 32
-H100s, while also beating Triton + NCCL GIN by **5–16.5%** (CG) and
-**2–11%** (BiCGStab) at 32 H100s with identical bits.
+With CUDA graphs, on the exact same nodes, Triton + Aboleth `split` is
+faster than the fastest aCG variant at **every point from 1 to 32 GPUs**:
+**26–37% faster** (1.34×–1.59×) on pipelined CG and **6–24% faster**
+(1.07×–1.31×) on pipelined BiCGStab `-rr` at 32 H100s, while also beating
+Triton + NCCL GIN across all six 32-GPU points by **4.3–19.1%** (CG) and
+**2.3–14.2%** (BiCGStab) with identical bits.
 
 ## Where the data is, and how to reproduce
 
