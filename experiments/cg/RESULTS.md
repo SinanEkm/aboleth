@@ -164,12 +164,16 @@ plan, the code layout and how to continue, read `HANDOFF.md`. Last updated 2026-
   cross-node points, as the halo already overlaps the SpMV; off by
   default (`ABOLETH_CG_REUSE`).
 - **The cardiac matrix heart12 on 32 GPUs** (section 16, 2026-12-26;
-  139.6M rows, 2.1G nonzeros, 30–100× the SuiteSparse matrices): Triton's
-  graph BiCGStab takes 1966 µs per iteration with NCCL GIN and 2075 with
-  Aboleth, against 2353 for aCG's fastest (3-stream graph): 16% and 12%
-  faster. NCCL GIN and Aboleth give the same bits. SpMV dominates at this
-  size, so graphs and streams change aCG by under 7%. The 256-GPU run is
-  waiting in the queue.
+  re-timed 2026-12-30 after side-stream and reduction fixes; 139.6M rows,
+  2.1G nonzeros, 30–100× the SuiteSparse matrices): with the fixed
+  Aboleth solver, Triton's graph BiCGStab takes 1965 µs per iteration
+  with NCCL GIN and 1969 µs with Aboleth `split` (down from 2075 µs,
+  -5.1%; 2124 µs without side streams), against 2355 µs for aCG's fastest
+  (3-stream graph): both are **16% faster than aCG**, and eager Aboleth
+  (1983 µs) beats eager NCCL GIN (2083 µs) by 4.8%; same bits throughout.
+  SpMV dominates at this size, so graphs and streams change aCG by under
+  7%. The 64-, 128- and 256-GPU runs (`50844118`, `50844119`, `50842107`)
+  are queued on `acc_ehpc`.
 
 ### Side-by-side summary: aCG vs Triton (µs/iter, 10,000 iterations)
 
@@ -2666,18 +2670,26 @@ The partitions are well balanced (from the pieces' `meta.json`):
 
 ### Time per iteration, MareNostrum 5 H100s (32 GPUs, 8 nodes, 1,000 iterations, `-rr`)
 
-| Solver | µs per iteration |
-|---|---|
-| aCG eager, 2-stream / 3-stream | 2520 / 2365 |
-| aCG graph, 2-stream / 3-stream | 2502 / 2353 |
-| Triton NCCL GIN, eager / graph | 2113 / **1966** |
-| Triton Aboleth, eager / graph | 2149 / 2075 |
+Original run (2026-12-26, job `50645238`, pre-side-stream Aboleth) and
+post-fix re-timing (2026-12-30, job `50844175`, with side streams and
+section 20's reduction fixes):
 
-- **Triton is faster than aCG.** Its graph versions are 16% (NCCL GIN) and
-  12% (Aboleth) faster than aCG's fastest, the 3-stream graph; even eager
-  Triton is 9–10% faster.
-- **Aboleth against NCCL GIN:** 5% slower graph against graph, 2% eager
-  against eager. On the small matrices at 32 GPUs the graph gap was 1–26%.
+| Solver | 2026-12-26 (`50645238`) | 2026-12-30 (`50844175`) |
+|---|---|---|
+| aCG eager, 2-stream / 3-stream | 2520 / 2365 | 2505 / 2372 |
+| aCG graph, 2-stream / 3-stream | 2502 / 2353 | 2493 / 2355 |
+| Triton NCCL GIN, eager / graph | 2113 / **1966** | 2083 / **1965** |
+| Triton Aboleth `inplace` (`STREAMS=0`), eager / graph | — | 2124 / 2124 |
+| Triton Aboleth `split`, eager / graph | 2149 / 2075 | **1983** / 1969 |
+
+- **Triton is faster than aCG.** Both graph versions (NCCL GIN 1965 µs,
+  fixed Aboleth `split` 1969 µs) are **16.4–16.6% faster** than aCG's
+  fastest (3-stream graph, 2355 µs); even eager Triton is 12–16% faster.
+- **Side streams and reduction fixes close the Aboleth gap on heart12:**
+  Aboleth graph drops from 2075 to **1969 µs** (-5.1%, and -7.3% against
+  `ABOLETH_CG_STREAMS=0`'s 2124 µs on the same nodes), matching NCCL GIN
+  within 0.2%; eager Aboleth drops from 2149 to **1983 µs** (-7.7%),
+  beating eager NCCL GIN (2083 µs) by **4.8%**, with identical bits.
 - **Communication matters less here.** Each GPU multiplies 66 million
   nonzeros per SpMV, and only 2.6% of its rows border another GPU's, so
   SpMV dominates every iteration. That is why aCG gains little from graphs
@@ -2686,11 +2698,12 @@ The partitions are well balanced (from the pieces' `meta.json`):
   close to their graph versions here.
 - **Each number is one run.** I took no profiles of heart12.
 
-### 256 GPUs: pending
+### 64, 128 and 256 GPUs: pending
 
-The same job on 256 GPUs (64 nodes, `acc_ehpc`, job `50646065`) was
-submitted on 2026-12-26 after the 32-GPU check passed. As of 2026-12-28 it
-is waiting for nodes, with an estimated start of 2026-12-29 20:54.
+The same job on 64 GPUs (16 nodes, `acc_ehpc`, job `50844118`), 128 GPUs
+(32 nodes, `acc_ehpc`, job `50844119`) and 256 GPUs (64 nodes, `acc_ehpc`,
+job `50842107`, replacing the pre-fix `50646065` / `50748300`) are queued
+on MareNostrum 5 with the updated Aboleth code (`INPLACE=1`, `STEPS=time`).
 
 ## 17. Aboleth Tier 2 communication: pipelined CG and BiCGStab (2026-12-25/26)
 
@@ -3200,7 +3213,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | Aboleth declared reuse (section 19) | MareNostrum 5 project folder: `cg-results/<m>/np{16,32}/bicgstab-reuse/` and `aboleth-reuse/` (code copy `cg-reuse/`; jobs `50753140`, `50753599`, `50753866`, `50754241`, logs in `cg-logs/`); logs copied to `~/matrices/<m>/aboleth/{bicgstab,aboleth}-reuse/np{16,32}/` and `~/matrices/aboleth-logs/` |
 | Aboleth side streams (section 18) | MareNostrum 5 project folder: `cg-results/<m>/np{16,32}/bicgstab-streams2/` and `aboleth-streams2/` (corrected fix; `profile/` with `summary.txt` at 32 GPUs), `*-streams/` (first fix, superseded), `bicgstab/profile/summary-aboleth.txt` (NCCL GIN against Aboleth, jobs `50735361`, `50736618`); job logs in `cg-logs/`; logs, summaries and rank-0 traces copied to `~/matrices/<m>/aboleth/{bicgstab,aboleth}-streams{,2}/np{16,32}/` and `~/matrices/<m>/aboleth/bicgstab/np{16,32}/profile/` |
 | Aboleth Tier 2 (section 17) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: Aboleth build in `aboleth/` (logs in `aboleth/logs/`), CG outputs in `cg-results/<m>/np{1,4,16,32}/aboleth/`, BiCGStab outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`triton-bicgstab[-aboleth]-rr[-graph]/` and `.log`, `spmv-configs-rr.json`), job logs in `cg-logs/` (check `50585633`; CG `50587698`, `50585716`, `50586015`, `50587037`; BiCGStab `50643401`, `50642280`, `50642659`, `50642929`); logs and results (no x) copied to `~/matrices/<m>/aboleth/{cg,bicgstab}/np{1,4,16,32}/`, job logs to `~/matrices/aboleth-logs/` |
-| heart12 (section 16) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: pieces in `matrices/heart12/heart12-parts{32,64,128,256}/` (logs beside them), outputs in `cg-results/heart12/np32/bicgstab/`, job logs in `cg-logs/` (partition `50643931`, 32 GPUs `50645238`); logs, results and `meta.json` copied to `~/matrices/heart12/` |
+| heart12 (section 16) | MareNostrum 5 project folder `/gpfs/projects/etur02/sekmekcibasi/`: pieces in `matrices/heart12/heart12-parts{32,64,128,256}/` (logs beside them), original 32-GPU outputs in `cg-results/heart12/np32/bicgstab/` (job `50645238`), post-fix 32-GPU re-timing in `cg-results/quick-exp/np32/heart12/` (job `50844175`, log `cg-logs/quick-np32-50844175.out`), partition job `50643931`; pending 64/128/256-GPU jobs `50844118`, `50844119`, `50842107`; original logs, results and `meta.json` copied to `~/matrices/heart12/` |
 | Pipelined BiCGStab with replacement (section 14) | MareNostrum 5: `results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr-{2s,3s}.log`, `triton-bicgstab-rr[-graph]/` and `.log`; at 4 and 32 GPUs the runs to 1e-9, `*-rr-2s-tol.log`, `triton-bicgstab-rr-graph[-nocap]-tol/`, which at 32 GPUs hold the 60,000-iteration runs, the 10,000-iteration ones only in job log `49922379`; at 32 GPUs the plain files are now job `49923565`'s), cross-node check `pipelined-check-49921623/`, job logs in `logs/` (`49921623`, `49921661`, `49921968`, `49922288`, `49922379`, `49923340`, `49923565`); copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`, section 13's 32-GPU plain runs moved to `np32-job49920928/` |
 | Pipelined BiCGStab (section 13) | MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-{2s,3s}.log`, `triton-bicgstab[-graph]/` and `.log`; at 4 GPUs also the runs to 1e-9, `*-tol*`), cross-node checks in `pipelined-check-{49919800,49919883}/`, job logs in `logs/`; copied without x to `~/matrices/<m>/bicgstab/np{1,4,16,32}/` |
 | MareNostrum 5 scaling (section 7) | `~/matrices/mn5-scaling/<m>/np{1,4,16,32}/` (aCG log and x, Triton `triton/result.json` and log, `profile/` with one Nsight Systems report per rank and solver), `scaling.json`, job logs in `logs/`; SQLite exports only on MareNostrum 5, `/gpfs/scratch/etur02/koc037305/cg-scaling/results/` |
