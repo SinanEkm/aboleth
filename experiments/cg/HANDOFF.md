@@ -438,16 +438,24 @@ put + signal per peer, then a plain `aboleth.wait(s)`.
    fragment / device function) and call both from one halo-send kernel and
    one reduction kernel, as NCCL GIN does, instead of one launch per
    transport.
-3. **`vector-wqe-stores`** (off by default): 16-byte RDMA-write WQE stores;
-   changes 3 of our RDMA kernels. Time it on and off.
+3. **`vector-wqe-stores`** — *tried 2026-12-30 (`RESULTS.md` section 22):
+   flat within ±0.3 µs across all 16- and 32-GPU CG/BiCGStab graph runs
+   (including `heart12`), and hung twice in eager BiCGStab (`heart12` 32
+   GPUs, Queen 16 GPUs); keep off.* (16-byte RDMA-write WQE stores;
+   changes 3 of our RDMA kernels.)
 4. **`endpoint-fanout`** for large halos (heart12): splitting a transfer
    over several NIC queues; does not fire on today's kernels, check whether
    it would with a record domain.
 5. **A persistent solve** (one kernel looping over iterations) would bring
    in `elide-epochs`, `defer-announcement` and `coalesce-submissions`;
-   a large redesign.
-6. **Keep SMs free:** cap the SpMV grid so communication kernels can start
-   while it runs (an alternative to the stream fix below).
+   a large redesign. *Section 22's post-fix 32-GPU profiles show the
+   20–38 µs inter-graph replay gap (`GPU idle` + `cudaGraphLaunch`) is now
+   the #1 bottleneck on Serena and Bump, so multi-iteration graph
+   unrolling or a persistent solve is the highest-leverage next step.*
+6. **Keep SMs free:** *section 22's post-fix 32-GPU profiles show side
+   streams already eliminated SM contention (`reduce_leaders_kernel`
+   overlaps `spmv_dot_kernel` directly), so capping the SpMV grid is
+   unlikely to help.*
 
 Already tried (fix 1 of section 17's profile): the Aboleth launches on
 their own highest-priority streams (`cg_pipelined_aboleth.SideStreams`,
