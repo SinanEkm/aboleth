@@ -453,13 +453,26 @@ findings** directly corroborated by the 16-GPU Nsight Systems timelines:
 
 ---
 
-## 11. P2P `halo_send_kernel` double-copies through a local HBM staging buffer (+ `ttg.barrier` + byte tail loops + 2 SASS spills)
+## 11. [IMPLEMENTED] P2P `halo_send_kernel` double-copies through a local HBM staging buffer (+ `ttg.barrier` + byte tail loops + 2 SASS spills)
 
-- **Evidence:** In 16- and 32-GPU Nsight Systems profiles (`RESULTS.md`
-  section 22), Aboleth's `kernels: halo` is **55–60% longer** than NCCL GIN's
-  (70.7 vs 44.1 µs on 16-GPU Bump CG; 154.6 vs 100.5 µs on 16-GPU Bump
-  BiCGStab; 181.3 vs 115.7 µs on 16-GPU Queen BiCGStab).
-- **Finding in Lowered TTIR (`halo_send_kernel.ttir`, P2P):**
+- **Status:** **Implemented and verified** (`p2p-elide-staging`, enabled by
+  default in `AbolethLowerP2PPass` and `python/aboleth/compiler.py`). Full
+  write-up, safety conditions, before/after Lowered TTIR, 4×A100 & 16/32×H100
+  results, and SVG figures in
+  [`optimizations/02_p2p_staging_elision.md`](optimizations/02_p2p_staging_elision.md).
+- **Measured results (MareNostrum 5 H100, 100% bitwise `SAME`, on top of #10):**
+  - `sm_90a` `halo_send_kernel` scorecard: PTX lines `756 → 506` (`-33%`),
+    `bar.sync: 2 → 1`, stores `25 → 8`, **SASS register spills `2 → 0`**.
+  - Per-kernel speedup: 16-GPU `Bump_2911` P2P `halo_send_kernel` **`41.78 → 15.34 µs`
+    (`2.72×`)** CG / **`49.07 → 20.49 µs` (`2.40×`)** BiCGStab; total
+    `kernels: halo` dropped `71.1 → 44.4 µs` (`-37.6%`, matching NCCL GIN's
+    `44.1 µs`) CG and `171.9 → 101.5 µs` (`-41.0%`, matching NCCL GIN's
+    `100.5 µs`) BiCGStab. On 32 H100s, `Bump_2911` P2P `halo_send_kernel`
+    dropped `14.66 → 6.69 µs` (`2.19×`) CG / `19.53 → 9.89 µs` (`1.97×`) BiCGStab.
+  - Wall-time speedup (32 H100s, same nodes): BiCGStab Serena `-3.21%`
+    (`-4.97 µs/it`), BiCGStab Queen `-1.10%` (`-2.93 µs/it`), BiCGStab Bump
+    `-0.95%` (`-1.83 µs/it`), CG Serena `-0.93%` (`-0.68 µs/it`).
+- **Original finding in Lowered TTIR (`halo_send_kernel.ttir`, P2P):**
   ```mlir
   L 59: tt.store %1, %4, %live_27 : tensor<1024x!tt.ptr<f64>>   // 1) Pack w[send_index] into local HBM staging buffer
   L 71: ttg.barrier all
@@ -469,13 +482,6 @@ findings** directly corroborated by the 16-GPU Nsight Systems timelines:
   L120: tt.store %t_29, %t_30 : !tt.ptr<i8>                      // 1B byte tail loop
   L123: %s_23 = tt.atomic_rmw exch, release, sys, %s_15, %epoch_8 // 3) NVLink atomic exch signal
   ```
-  Plus `halo_send_kernel.sass` shows **2 register spills** (`LDL`/`STL`).
-- **Optimization idea (P2P staging elision):** When `aboleth.put` lowers to
-  P2P and its source region is freshly written by the same kernel with no other
-  readers, rewrite the producer stores to write **directly to the remote P2P
-  destination**—eliminating the HBM staging round-trip, `ttg.barrier all`, the
-  copy loop, and the 8B/1B tail loops (and when the byte count is provably a
-  multiple of 8, elide the 1-byte tail loop even without staging elision).
 
 ---
 
