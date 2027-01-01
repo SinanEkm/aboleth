@@ -237,12 +237,38 @@ ABOLETH_CG_TRANSPORT=rdma ABOLETH_RDMA_SUBMIT=staged ABOLETH_CG_FAKE_LSA=2 \
 
 ---
 
-## 7. Full CQE poll + `%clock64` timeout + CQ doorbell on every `put_inline` round
+## 7. [IMPLEMENTED] Full CQE poll + `%clock64` timeout + CQ doorbell on every `put_inline` round
 
-- **Finding:** Every butterfly round in `allreduce2_leaders_kernel` (3 rounds
-  at 32 GPUs, 6 rounds at 256 GPUs) executes a full CQE poll loop (with a
-  `%clock64` read on every iteration), reloads CQE + WQE counter, computes and
-  stores a 4-way error status, updates CQ consumer index, and rings the CQ
+- **Status:** **Implemented and verified** (`rdma-lazy-inline-cqe`, enabled by
+  default in `AbolethLowerRDMAPass` and `python/aboleth/compiler.py`, with
+  per-endpoint `cq_producer` ticket serialization in word 5 of
+  `completion_consumer`, default stride `128` WQE slots = 1 cumulative CQE
+  every 64 two-WQE sends, dead trailing `bar.sync 0` elision, and single
+  `st.release.gpu` handoff). Full write-up, deadlock-freedom proof, stride
+  ablation (`32` vs `128`), 16/32-GPU H100 results, and SVG figures in
+  [`optimizations/04_rdma_lazy_inline_cqe.md`](optimizations/04_rdma_lazy_inline_cqe.md).
+- **Measured results (MareNostrum 5 H100, 100% bitwise `SAME`, same nodes, job `50939163`):**
+  - Per-kernel speedup (32 H100s, Serena): `allreduce2_leaders_kernel` mean
+    **`35.71 → 30.90 µs` (`-13.5%`, `-4.81 µs`)** and clean non-poll iteration
+    **`32.2 → 20.7 µs` (`-35.7%`, `-11.5 µs`)**; BiCGStab
+    `reduce_leaders_kernel` mean **`38.57 → 33.45 µs` (`-13.3%`, `-5.12 µs`)**;
+    total `kernels: allreduce` dropped `46.7 → 42.2 µs` (`-9.6%`) CG and
+    `107.6 → 95.8 µs` (`-11.0%`) BiCGStab. On 16 H100s (`50937826`), CG
+    `allreduce2_leaders_kernel` median dropped **`29.31 → 22.56 µs` (`-23.0%`)**.
+  - End-to-end wall-time speedup (32 H100s, same nodes, 10/10 pairs improved,
+    zero regressions):
+    - **CG `split`:** `Serena` **`-5.15%`** (`69.21 → 65.64 µs/it`),
+      `Bump_2911` **`-5.34%`** (`90.00 → 85.20 µs/it`), `Queen_4147` `-0.08%`.
+    - **BiCGStab `-rr` `split`:** `Serena` **`-3.54%`** (`145.13 → 139.99 µs/it`),
+      `Bump_2911` **`-2.21%`** (`187.27 → 183.13 µs/it`), `Queen_4147` `-0.07%`.
+    - **CG `onekernel`:** `Serena` **`-4.38%`** (`77.88 → 74.47 µs/it`),
+      `Bump_2911` **`-6.27%`** (`99.76 → 93.51 µs/it`).
+    - **BiCGStab `onekernel`:** `Serena` **`-1.88%`** (`158.07 → 155.11 µs/it`),
+      `Bump_2911` **`-2.11%`** (`206.49 → 202.14 µs/it`).
+- **Original finding:** Every butterfly round in `allreduce2_leaders_kernel` (3 rounds
+  at 32 GPUs, 6 rounds at 256 GPUs) executed a full CQE poll loop (with a
+  `%clock64` read on every iteration), reloaded CQE + WQE counter, computed and
+  stored a 4-way error status, updated CQ consumer index, and rang the CQ
   doorbell (`st.relaxed.sys`).
 - **Why it is unnecessary:** Unlike `aboleth.put`, `aboleth.put_inline` copies
   the 16-byte payload directly into the WQE—**there is no source buffer to
