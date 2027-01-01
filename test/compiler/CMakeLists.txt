@@ -521,3 +521,11 @@ aboleth_add_ir_test(ir.rdma-empty-put FILE rdma-empty-put.mlir
 
 aboleth_add_ir_test(ir.rdma-ring-index
   FILE rdma-ring-index.mlir PASSES form-batches lower-rdma)
+aboleth_add_ir_test(ir.lower-rdma-lazy-inline-cqe.on
+  FILE lower-rdma-lazy-inline-cqe.mlir
+  PASSES form-batches "lower-rdma=lazy-inline-cqe"
+  CHECK_PREFIX LAZY)
+aboleth_add_ir_test(ir.lower-rdma-lazy-inline-cqe.off
+  FILE lower-rdma-lazy-inline-cqe.mlir
+  PASSES form-batches lower-rdma
+  CHECK_PREFIX PLAIN)
