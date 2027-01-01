@@ -97,7 +97,18 @@ def AbolethLowerRDMAPass
     Option<"vectorWqeStores", "vector-wqe-stores", "bool",
            /*default=*/"false",
            "Write each RDMA-write WQE as three 16-byte stores instead of "
-           "ten scalar ones.">
+           "ten scalar ones.">,
+    Option<"lazyInlineCqe", "lazy-inline-cqe", "bool",
+           /*default=*/"false",
+           "Elide per-submission CQE requests and polling for inline-only "
+           "RDMA batches (PostInlineOp + optional PostSignalOp with an "
+           "unconditional poll), requesting one cumulative CQE every "
+           "lazy-inline-cqe-stride WQE slots and serializing CQ consumers "
+           "via a per-endpoint CQ ticket.">,
+    Option<"lazyInlineCqeStride", "lazy-inline-cqe-stride", "unsigned",
+           /*default=*/"128",
+           "WQE-slot stride (power of two, clamped to send_wqe_count/2) "
+           "between cumulative CQEs when lazy-inline-cqe is enabled.">
   ];
 }
 

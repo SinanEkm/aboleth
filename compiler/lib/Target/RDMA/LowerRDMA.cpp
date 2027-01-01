@@ -14,6 +14,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/bit.h"
 
 #include <algorithm>
 #include <string>
@@ -275,6 +276,149 @@ Value completionStatePointer(OpBuilder &builder, Location loc, Value endpoint,
                              std::uint32_t word) {
   Value stateAddress = endpointWord(builder, loc, endpoint, 6);
   return emit::stateWordPointer(builder, loc, stateAddress, word);
+}
+
+// Word 5 of the completion state block (byte offset 40, immediately after the
+// 8-byte atomic reply sink) counts signaled CQEs posted on this endpoint in
+// doorbell (ready_head) order so pollers can serialize across unsignaled
+// inline batches without deadlocking on completed_tail.
+constexpr std::uint32_t kCqProducerStateWord = 5;
+
+void emitCtaBarrier(OpBuilder &builder, Location loc) {
+  triton::ElementwiseInlineAsmOp::create(
+      builder, loc, TypeRange{builder.getI32Type()},
+      "bar.sync 0;\nmov.u32 $0, 0;", "=r", /*isPure=*/false, /*pack=*/1,
+      ValueRange{});
+}
+
+// Return true if any operation after `op` in the enclosing function may still
+// access memory or execute inside a loop — i.e., non-zero threads in a
+// multi-warp CTA must wait at a CTA barrier for thread 0's CQE poll to finish.
+// When only trailing polls and `tt.return` remain at top level (e.g.
+// halo_send_kernel, allreduce2_leaders_kernel), no barrier is needed.
+bool pollNeedsTrailingBarrier(Operation *op) {
+  Block *block = op->getBlock();
+  if (!block || !isa_and_nonnull<triton::FuncOp>(block->getParentOp()))
+    return true;
+  for (Operation *next = op->getNextNode(); next; next = next->getNextNode()) {
+    if (isa<triton::ReturnOp, PollOp>(next))
+      continue;
+    if (next->getNumRegions() > 0)
+      return true;
+    if (!isMemoryEffectFree(next))
+      return true;
+  }
+  return false;
+}
+
+// Acquire the next monotonically increasing CQ slot index inside the
+// ready_head critical section (or on an exclusive single-issuer endpoint).
+// Only thread 0 updates cq_producer and only when a CQE is requested; all
+// other threads (and unsignaled batches) receive 0 and never enter the CQE
+// poll loop.
+Value acquireCqeTicket(OpBuilder &builder, Location loc, Value endpoint,
+                       Value readyState, Value signalCompletion,
+                       bool singleIssuer, bool alreadySingleThread) {
+  if (alreadySingleThread) {
+    if (!singleIssuer)
+      (void)acquireLoad64(builder, loc, readyState, /*gpuScope=*/true);
+    Value cqProducer =
+        completionStatePointer(builder, loc, endpoint, kCqProducerStateWord);
+    Value ticket = acquireLoad64(builder, loc, cqProducer, /*gpuScope=*/true);
+    Value next = arith::AddIOp::create(
+        builder, loc, ticket, i64Constant(builder, loc, 1));
+    releaseStore64(builder, loc, cqProducer, next, /*firstLaneOnly=*/false,
+                   emit::StoreOrder::RelaxedGpu);
+    return ticket;
+  }
+  Value lane = isFirstThread(builder, loc);
+  Value take = signalCompletion
+                   ? arith::AndIOp::create(builder, loc, lane, signalCompletion)
+                         .getResult()
+                   : lane;
+  auto ticketIf = scf::IfOp::create(
+      builder, loc, TypeRange{builder.getI64Type()}, take,
+      /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    Block *thenBlock = ticketIf.getThenRegion().empty()
+                           ? builder.createBlock(&ticketIf.getThenRegion())
+                           : &ticketIf.getThenRegion().front();
+    builder.setInsertionPointToStart(thenBlock);
+    if (!singleIssuer)
+      (void)acquireLoad64(builder, loc, readyState, /*gpuScope=*/true);
+    Value cqProducer =
+        completionStatePointer(builder, loc, endpoint, kCqProducerStateWord);
+    Value ticket = acquireLoad64(builder, loc, cqProducer, /*gpuScope=*/true);
+    Value next = arith::AddIOp::create(
+        builder, loc, ticket, i64Constant(builder, loc, 1));
+    releaseStore64(builder, loc, cqProducer, next, /*firstLaneOnly=*/false,
+                   emit::StoreOrder::RelaxedGpu);
+    scf::YieldOp::create(builder, loc, ValueRange{ticket});
+  }
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    Block *elseBlock = ticketIf.getElseRegion().empty()
+                           ? builder.createBlock(&ticketIf.getElseRegion())
+                           : &ticketIf.getElseRegion().front();
+    builder.setInsertionPointToStart(elseBlock);
+    scf::YieldOp::create(builder, loc,
+                         ValueRange{i64Constant(builder, loc, 0)});
+  }
+  return ticketIf.getResult(0);
+}
+
+// Inline-only batches carry their entire payload inside the WQE (no DMA read
+// from a local source buffer), so their unconditional poll exists only to
+// reclaim send-queue slots and can be satisfied by a periodic cumulative CQE.
+bool isLazyInlineBatch(SubmitOp submission, PollOp poll,
+                       bool carriesCompletionNop) {
+  if (!poll || poll.getPredicate() || poll.getSelfReclaim() ||
+      carriesCompletionNop)
+    return false;
+  if (submission.getGroup() || submission.getDeferCompletion() ||
+      submission.getHeadPublication() || submission.getDeferredAnnouncement() ||
+      submission.getExternalPublication())
+    return false;
+  auto transfers = submission.getTransfers();
+  if (transfers.empty())
+    return false;
+  bool hasInline = false;
+  for (Value transfer : transfers) {
+    Operation *op = transfer.getDefiningOp();
+    if (isa_and_nonnull<PostInlineOp>(op))
+      hasInline = true;
+    else if (!isa_and_nonnull<PostSignalOp>(op))
+      return false;
+  }
+  return hasInline;
+}
+
+// Return true whenever [batchBase, batchEnd) reaches or crosses a multiple of
+// stride = min(pow2(configuredStride), sendWqeCount / 2) WQE slots (or always
+// when the queue is too small to defer).
+Value computeLazyCqeDue(OpBuilder &builder, Location loc, Value batchBase,
+                        Value batchEnd, Value sendWqeCount,
+                        std::uint32_t batchBlocks, unsigned configuredStride) {
+  std::uint64_t stridePow2 =
+      configuredStride >= 2
+          ? llvm::bit_floor(static_cast<std::uint64_t>(configuredStride))
+          : 2;
+  Value halfCap = arith::ShRUIOp::create(
+      builder, loc, zeroExtend64(builder, loc, sendWqeCount),
+      i64Constant(builder, loc, 1));
+  Value stride = arith::MinUIOp::create(
+      builder, loc, i64Constant(builder, loc, stridePow2), halfCap);
+  Value smallQueue = arith::CmpIOp::create(
+      builder, loc, arith::CmpIPredicate::ule, stride,
+      i64Constant(builder, loc, batchBlocks));
+  Value mask = arith::SubIOp::create(
+      builder, loc, i64Constant(builder, loc, 0), stride);
+  Value baseBucket = arith::AndIOp::create(builder, loc, batchBase, mask);
+  Value endBucket = arith::AndIOp::create(builder, loc, batchEnd, mask);
+  Value crossed = arith::CmpIOp::create(
+      builder, loc, arith::CmpIPredicate::ne, baseBucket, endBucket);
+  return arith::OrIOp::create(builder, loc, smallQueue, crossed);
 }
 
 void waitForQueueCapacity(OpBuilder &builder, Location loc, Value endpoint,
@@ -773,7 +917,9 @@ LogicalResult lowerCompletion(Operation *op, Location loc, Value endpoint,
                               Value batchBase, Value batchEnd,
                               Value predicate = {},
                               bool coalesced = false,
-                              bool detached = false) {
+                              bool detached = false,
+                              Value cqeTicket = {},
+                              bool alreadySingleThread = false) {
   if (failed(validateEndpoint(endpoint, op)))
     return failure();
   OpBuilder builder(op);
@@ -783,6 +929,17 @@ LogicalResult lowerCompletion(Operation *op, Location loc, Value endpoint,
         /*withElseRegion=*/false);
     builder.setInsertionPoint(
         conditional.thenBlock()->getTerminator());
+  }
+
+  const bool ticketed = static_cast<bool>(cqeTicket);
+  const bool singleThreadStore = detached || ticketed;
+  if (ticketed && !alreadySingleThread) {
+    Value lane = isFirstThread(builder, loc);
+    auto laneGuard = scf::IfOp::create(
+        builder, loc, TypeRange{}, lane, /*withElseRegion=*/false);
+    if (pollNeedsTrailingBarrier(op))
+      emitCtaBarrier(builder, loc);
+    builder.setInsertionPoint(laneGuard.thenBlock()->getTerminator());
   }
 
   Value completionQueue = endpointWord(builder, loc, endpoint, 3);
@@ -797,11 +954,18 @@ LogicalResult lowerCompletion(Operation *op, Location loc, Value endpoint,
   Value completedState =
       completionStatePointer(builder, loc, endpoint, /*word=*/1);
   Value completionBase = batchBase;
-  if (coalesced)
-    completionBase = loadValue(
-        builder, loc, completedState, /*isVolatile=*/true);
-  waitUntilEqual(builder, loc, completedState, completionBase);
-  Value consumer = loadValue(builder, loc, consumerState);
+  Value consumer;
+  if (ticketed) {
+    waitUntilEqual(builder, loc, consumerState, cqeTicket);
+    (void)acquireLoad64(builder, loc, consumerState, /*gpuScope=*/true);
+    consumer = cqeTicket;
+  } else {
+    if (coalesced)
+      completionBase = loadValue(
+          builder, loc, completedState, /*isVolatile=*/true);
+    waitUntilEqual(builder, loc, completedState, completionBase);
+    consumer = loadValue(builder, loc, consumerState);
+  }
 
   Value count64 = zeroExtend64(builder, loc, cqeCount);
   Value size64 = zeroExtend64(builder, loc, cqeSize);
@@ -901,8 +1065,6 @@ LogicalResult lowerCompletion(Operation *op, Location loc, Value endpoint,
       builder, loc, consumer, i64Constant(builder, loc, 1));
   Value nextConsumer = arith::SelectOp::create(
       builder, loc, completionSuccess, advancedConsumer, consumer);
-  emit::storeThrough64(
-      builder, loc, consumerState, nextConsumer, detached);
   Value consumer32 = arith::TruncIOp::create(
       builder, loc, builder.getI32Type(), nextConsumer);
   consumer32 = arith::AndIOp::create(
@@ -910,17 +1072,8 @@ LogicalResult lowerCompletion(Operation *op, Location loc, Value endpoint,
   Value cqDbrecValue = byteSwap32(builder, loc, consumer32);
   Value completionDbrec = pointerFromAddress(
       builder, loc, completionDbrecAddress, builder.getI32Type());
-  // The CQ DBREC is a consumer-index hint the NIC reads at its leisure;
-  // relaxed is enough. The completed head is consumed only by GPU threads
-  // (capacity waits, drain), so it publishes at GPU scope.
-  releaseStore32(builder, loc, completionDbrec, cqDbrecValue,
-                 /*firstLaneOnly=*/!detached,
-                 emit::StoreOrder::RelaxedSys);
   Value completedValue = arith::SelectOp::create(
       builder, loc, completionSuccess, batchEnd, completionBase);
-  releaseStore64(builder, loc, completedState, completedValue,
-                 /*firstLaneOnly=*/!detached,
-                 emit::StoreOrder::ReleaseGpu);
 
   Value finalOpcodeValid = arith::CmpIOp::create(
       builder, loc, arith::CmpIPredicate::ne, finalOpcode,
@@ -945,6 +1098,34 @@ LogicalResult lowerCompletion(Operation *op, Location loc, Value endpoint,
       errorCode);
   Value errorState =
       completionStatePointer(builder, loc, endpoint, /*word=*/3);
+
+  if (ticketed) {
+    // Publish CQ DBREC, retired head, and error status before releasing
+    // cq_consumer to the next queued poller (ticket + 1). One GPU-scope
+    // release on consumerState orders completedState and errorState ahead of
+    // handing off the CQ turn.
+    releaseStore32(builder, loc, completionDbrec, cqDbrecValue,
+                   /*firstLaneOnly=*/false, emit::StoreOrder::RelaxedSys);
+    releaseStore64(builder, loc, completedState, completedValue,
+                   /*firstLaneOnly=*/false, emit::StoreOrder::RelaxedGpu);
+    emit::storeThrough64(
+        builder, loc, errorState, reportedError, /*perThread=*/true);
+    releaseStore64(builder, loc, consumerState, nextConsumer,
+                   /*firstLaneOnly=*/false, emit::StoreOrder::ReleaseGpu);
+    return success();
+  }
+
+  emit::storeThrough64(
+      builder, loc, consumerState, nextConsumer, singleThreadStore);
+  // The CQ DBREC is a consumer-index hint the NIC reads at its leisure;
+  // relaxed is enough. The completed head is consumed only by GPU threads
+  // (capacity waits, drain), so it publishes at GPU scope.
+  releaseStore32(builder, loc, completionDbrec, cqDbrecValue,
+                 /*firstLaneOnly=*/!detached,
+                 emit::StoreOrder::RelaxedSys);
+  releaseStore64(builder, loc, completedState, completedValue,
+                 /*firstLaneOnly=*/!detached,
+                 emit::StoreOrder::ReleaseGpu);
   emit::storeThrough64(
       builder, loc, errorState, reportedError, detached);
   return success();
@@ -1192,7 +1373,8 @@ LogicalResult lowerReclaimingCompletion(Operation *op, Location loc,
 
 LogicalResult lowerGroupWait(WaitGroupOp op, Value endpoint,
                              Value groupBase,
-                             emit::StoreOrder doorbellOrder) {
+                             emit::StoreOrder doorbellOrder,
+                             bool useCqeTicket = false) {
   if (failed(validateEndpoint(endpoint, op)))
     return failure();
   OpBuilder builder(op);
@@ -1210,18 +1392,26 @@ LogicalResult lowerGroupWait(WaitGroupOp op, Value endpoint,
   Value readyState =
       completionStatePointer(builder, loc, endpoint, /*word=*/2);
   waitUntilEqual(builder, loc, readyState, completionWqe);
+  Value cqeTicket;
+  if (useCqeTicket)
+    cqeTicket = acquireCqeTicket(
+        builder, loc, endpoint, readyState, /*signalCompletion=*/{},
+        /*singleIssuer=*/false, /*alreadySingleThread=*/false);
   if (failed(lowerSubmit(op, loc, endpoint, groupEnd, /*detached=*/false,
                          doorbellOrder)))
     return failure();
   // Only other GPU threads read the ready head.
   releaseStore64(builder, loc, readyState, groupEnd, /*firstLaneOnly=*/true,
                  emit::StoreOrder::ReleaseGpu);
-  return lowerCompletion(op, loc, endpoint, groupBase, groupEnd);
+  return lowerCompletion(op, loc, endpoint, groupBase, groupEnd,
+                         /*predicate=*/{}, /*coalesced=*/false,
+                         /*detached=*/false, cqeTicket);
 }
 
 LogicalResult lowerDrain(DrainOp op, const DeviceLibrary *library,
                          bool detached, bool exclusive,
-                         emit::StoreOrder doorbellOrder) {
+                         emit::StoreOrder doorbellOrder,
+                         bool useCqeTicket = false) {
   auto materializedEndpoint = materializeEndpoint(op.getEndpoint(), op);
   if (failed(materializedEndpoint))
     return failure();
@@ -1255,6 +1445,8 @@ LogicalResult lowerDrain(DrainOp op, const DeviceLibrary *library,
   }
   auto guard = scf::IfOp::create(
       builder, loc, issuer, /*withElseRegion=*/false);
+  if (useCqeTicket && !detached && op.getIssuerScope() == "cta")
+    emitCtaBarrier(builder, loc);
   Operation *anchor = guard.thenYield();
   OpBuilder guarded(anchor);
   Value completedState =
@@ -1279,6 +1471,11 @@ LogicalResult lowerDrain(DrainOp op, const DeviceLibrary *library,
       completionStatePointer(guarded, loc, endpoint, /*word=*/2);
   if (!exclusive)
     waitUntilEqual(guarded, loc, readyState, completionWqe);
+  Value cqeTicket;
+  if (useCqeTicket)
+    cqeTicket = acquireCqeTicket(
+        guarded, loc, endpoint, readyState, /*signalCompletion=*/{},
+        exclusive, /*alreadySingleThread=*/true);
   if (failed(lowerSubmit(anchor, loc, endpoint, groupEnd, detached,
                          doorbellOrder)))
     return failure();
@@ -1286,7 +1483,8 @@ LogicalResult lowerDrain(DrainOp op, const DeviceLibrary *library,
                  /*firstLaneOnly=*/!detached,
                  emit::StoreOrder::ReleaseGpu);
   return lowerCompletion(anchor, loc, endpoint, groupBase, groupEnd,
-                         /*predicate=*/{}, /*coalesced=*/false, detached);
+                         /*predicate=*/{}, /*coalesced=*/false, detached,
+                         cqeTicket, /*alreadySingleThread=*/true);
 }
 
 LogicalResult lowerSystemFence(SystemFenceOp op) {
@@ -1463,8 +1661,28 @@ void LowerRDMA::runOnOperation() {
           "module-owned; a predicated wait that defers more than the queue "
           "holds will wait for capacity indefinitely");
   }
-  // Reserved send-queue range per submission, consumed by its poll.
-  llvm::DenseMap<Operation *, std::pair<Value, Value>> submissionRanges;
+  bool useLazyInlineCqe =
+      lazyInlineCqe && !deviceLibrary && !detachedFragment && !reclaimModule;
+  if (useLazyInlineCqe) {
+    getOperation().walk([&](Operation *op) {
+      if (isa<PublishHeadOp>(op))
+        useLazyInlineCqe = false;
+      else if (auto submission = dyn_cast<SubmitOp>(op)) {
+        if (submission.getHeadPublication() ||
+            submission.getExternalPublication())
+          useLazyInlineCqe = false;
+      }
+    });
+  }
+  struct SubmissionState {
+    Value base;
+    Value end;
+    Value lazyPred;
+    Value cqeTicket;
+  };
+  // Reserved send-queue range (plus optional lazy-CQE predicate and CQ ticket)
+  // per submission, consumed by its poll.
+  llvm::DenseMap<Operation *, SubmissionState> submissionRanges;
   llvm::DenseMap<Operation *, std::pair<Value, Value>> groupStates;
   auto lowerSubmission = [&](SubmitOp submission,
                              PollOp poll) -> LogicalResult {
@@ -1548,11 +1766,11 @@ void LowerRDMA::runOnOperation() {
     Value batchEnd = arith::AddIOp::create(
         submissionBuilder, submission.getLoc(), batchBase,
         i64Constant(submissionBuilder, submission.getLoc(), batchBlocks));
+    Value sendWqeCount;
     if (!deviceLibrary && !plannedReservation) {
       Value layout = endpointWord(
           submissionBuilder, submission.getLoc(), endpoint, 8);
-      Value sendWqeCount =
-          high32(submissionBuilder, submission.getLoc(), layout);
+      sendWqeCount = high32(submissionBuilder, submission.getLoc(), layout);
       if (reclaimModule)
         reclaimForCapacity(submissionBuilder, submission.getLoc(), endpoint,
                            batchEnd, sendWqeCount);
@@ -1565,21 +1783,36 @@ void LowerRDMA::runOnOperation() {
         submissionBuilder.getI1Type(),
         submissionBuilder.getBoolAttr(false));
     Value signalCompletion = noCompletion;
+    Value lazyPred;
     if (!submission.getGroup() && !submission.getDeferCompletion()) {
       if (!poll)
         return submission.emitError(
             "ungrouped RDMA submission has no completion poll");
       if (!carriesCompletionNop) {
-        signalCompletion = poll.getPredicate();
-        // A selfReclaim batch whose poll is not due still carries a CQE, so
-        // a later capacity wait or poll can retire it.
-        if (reclaimModule && poll.getSelfReclaim())
-          signalCompletion = Value{};
-        if (!signalCompletion)
-          signalCompletion = arith::ConstantOp::create(
-              submissionBuilder, submission.getLoc(),
-              submissionBuilder.getI1Type(),
-              submissionBuilder.getBoolAttr(true));
+        if (useLazyInlineCqe &&
+            isLazyInlineBatch(submission, poll, carriesCompletionNop)) {
+          if (!sendWqeCount) {
+            Value layout = endpointWord(
+                submissionBuilder, submission.getLoc(), endpoint, 8);
+            sendWqeCount =
+                high32(submissionBuilder, submission.getLoc(), layout);
+          }
+          lazyPred = computeLazyCqeDue(
+              submissionBuilder, submission.getLoc(), batchBase, batchEnd,
+              sendWqeCount, batchBlocks, lazyInlineCqeStride);
+          signalCompletion = lazyPred;
+        } else {
+          signalCompletion = poll.getPredicate();
+          // A selfReclaim batch whose poll is not due still carries a CQE, so
+          // a later capacity wait or poll can retire it.
+          if (reclaimModule && poll.getSelfReclaim())
+            signalCompletion = Value{};
+          if (!signalCompletion)
+            signalCompletion = arith::ConstantOp::create(
+                submissionBuilder, submission.getLoc(),
+                submissionBuilder.getI1Type(),
+                submissionBuilder.getBoolAttr(true));
+        }
       }
     }
 
@@ -1798,6 +2031,7 @@ void LowerRDMA::runOnOperation() {
         static_cast<bool>(submission.getHeadPublication());
     const bool externalPublication =
         static_cast<bool>(submission.getExternalPublication());
+    Value cqeTicket;
     if (externalPublication) {
       // The enclosing phase adapter publishes and completes this WQE.
     } else if (deviceLibrary) {
@@ -1856,6 +2090,14 @@ void LowerRDMA::runOnOperation() {
         if (!singleIssuer)
           waitUntilEqual(
               publishBuilder, submission.getLoc(), readyState, batchBase);
+        if (useLazyInlineCqe && !submission.getGroup() &&
+            !submission.getDeferCompletion()) {
+          Value ticketCond =
+              carriesCompletionNop ? Value{} : signalCompletion;
+          cqeTicket = acquireCqeTicket(
+              publishBuilder, submission.getLoc(), endpoint, readyState,
+              ticketCond, singleIssuer, /*alreadySingleThread=*/false);
+        }
         // A deferred announcement rings only when the poll is due; the ready
         // head below still advances, so the next ring on the endpoint, which
         // covers everything up to its own end, announces these commands.
@@ -1888,7 +2130,7 @@ void LowerRDMA::runOnOperation() {
         }
       }
     }
-    submissionRanges[submission] = {batchBase, batchEnd};
+    submissionRanges[submission] = {batchBase, batchEnd, lazyPred, cqeTicket};
     return success();
   };
 
@@ -1913,20 +2155,23 @@ void LowerRDMA::runOnOperation() {
           ::aboleth::abi::kRdmaSymbolPoll,
           ValueRange{
               address,
-              range->second.first,
-              range->second.second,
+              range->second.base,
+              range->second.end,
           });
       return success();
     }
     if (reclaimModule)
       return lowerReclaimingCompletion(poll, poll.getLoc(), *endpoint,
-                                       range->second.second,
+                                       range->second.end,
                                        poll.getPredicate());
+    Value effectivePred =
+        poll.getPredicate() ? poll.getPredicate() : range->second.lazyPred;
     return lowerCompletion(poll, poll.getLoc(), *endpoint,
-                           range->second.first, range->second.second,
-                           poll.getPredicate(),
+                           range->second.base, range->second.end,
+                           effectivePred,
                            static_cast<bool>(poll.getCoalesced()),
-                           detachedFragment);
+                           detachedFragment,
+                           range->second.cqeTicket);
   };
 
   auto lowerBeginGroupOp = [&](BeginGroupOp group) -> LogicalResult {
@@ -1953,14 +2198,14 @@ void LowerRDMA::runOnOperation() {
     if (state == groupStates.end())
       return wait.emitError("completion group has no direct RDMA state");
     return lowerGroupWait(wait, state->second.first, state->second.second,
-                          doorbellOrder);
+                          doorbellOrder, useLazyInlineCqe);
   };
 
   auto lowerDrainOp = [&](DrainOp drain) {
     return lowerDrain(drain, deviceLibrary, detachedFragment,
                       exclusiveIssuer ||
                           static_cast<bool>(drain.getExclusiveIssuer()),
-                      doorbellOrder);
+                      doorbellOrder, useLazyInlineCqe);
   };
 
   auto lowerSystemFenceOp = [&](SystemFenceOp fence) {

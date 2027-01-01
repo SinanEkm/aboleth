@@ -239,7 +239,8 @@ void addLowerRDMA(PassManager *manager,
     if (!set && value != "false" && value != "0" &&
         (name == "detached" || name == "exclusive" ||
          name == "gpu-scope-doorbell" || name == "invariant-descriptors" ||
-         name == "vector-wqe-stores" || name == "self-reclaim"))
+         name == "vector-wqe-stores" || name == "self-reclaim" ||
+         name == "lazy-inline-cqe"))
       llvm::report_fatal_error(llvm::Twine("aboleth_lower_rdma: ") + name +
                                " takes a boolean, not " + value);
     if (name == "bitcode-path")
@@ -256,7 +257,14 @@ void addLowerRDMA(PassManager *manager,
       options.invariantDescriptors = set;
     else if (name == "vector-wqe-stores")
       options.vectorWqeStores = set;
-    else
+    else if (name == "lazy-inline-cqe")
+      options.lazyInlineCqe = set;
+    else if (name == "lazy-inline-cqe-stride") {
+      if (value.empty())
+        llvm::report_fatal_error(
+            "aboleth_lower_rdma: lazy-inline-cqe-stride requires an integer");
+      options.lazyInlineCqeStride = static_cast<unsigned>(std::stoul(value.str()));
+    } else
       llvm::report_fatal_error(
           llvm::Twine("aboleth_lower_rdma: unknown option ") + arg);
   }

@@ -101,6 +101,7 @@ OPTIMIZATIONS = {
     "p2p-wide-inline": True,
     "p2p-elide-staging": True,
     "p2p-shared-fence": True,
+    "rdma-lazy-inline-cqe": True,
 }
 # Python target policy also changes generated code when the plugin is unchanged.
 # Include its revision in Triton's persistent cache identity.
@@ -469,6 +470,9 @@ def rdma_lowering_options(enabled: frozenset[str], *,
     if (not detached and "self-reclaim" in enabled
             and not _rdma_device_library_enabled()):
         options.append("self-reclaim")
+    if (not detached and "rdma-lazy-inline-cqe" in enabled
+            and not _rdma_device_library_enabled()):
+        options.append("lazy-inline-cqe")
     # Every queue is in GPU memory, and so is every payload source
     # (registration takes only CUDA tensors): a GPU-scope release publishes
     # the doorbell.

@@ -44,12 +44,14 @@ inline constexpr std::uint32_t kMaximumTransfers = 256;
 // failure, and how long a kernel is told to wait in the descriptors.
 inline constexpr std::uint32_t kTimeoutSeconds = 5;
 
-// The completion cell a kernel polls: a consumer index and the scratch the
-// fetch-add lands in, allocated as one device object.
+// The completion cell a kernel polls: words 0..3 hold consumer/completed/ready/
+// error, word 4 holds the atomic-reply sink (kRdmaAtomicResultOffset), and
+// word 5 holds the signaled-CQE ticket counter (cq_producer) used by
+// lazy-inline-cqe to serialize CQ consumers across unsignaled inline batches.
 inline constexpr std::size_t kCompletionStateWords = 4;
 inline constexpr std::size_t kCompletionAllocationBytes =
     aboleth::abi::kRdmaAtomicResultOffset +
-    sizeof(std::uint64_t);
+    2 * sizeof(std::uint64_t);
 
 // Inline-data capacity requested when the queue pair is created. The adapter
 // may grant less; what it granted is what the descriptor reports.
