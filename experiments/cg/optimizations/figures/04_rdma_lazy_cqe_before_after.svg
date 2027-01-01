@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620">
+  <defs>
+    <style>
+      .title { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 19px; font-weight: 700; fill: #111827; }
+      .subtitle { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 13px; fill: #4b5563; }
+      .sec-before { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 15px; font-weight: 700; fill: #991b1b; }
+      .sec-after { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 15px; font-weight: 700; fill: #065f46; }
+      .sec-proto { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #1e3a8a; }
+      .label { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #1f2937; }
+      .small { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 11px; fill: #374151; }
+      .code { font-family: 'DejaVu Sans Mono', monospace; font-size: 10.5px; fill: #111827; }
+      .pill { font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; font-weight: 700; fill: #ffffff; }
+      .badge { font-family: 'DejaVu Sans', Arial, sans-serif; font-size: 11px; font-weight: 700; fill: #ffffff; }
+    </style>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="620" fill="#ffffff" rx="10"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="title">Optimization #04: RDMA Lazy Cumulative CQE Polling for Inline Sends</text>
+  <text x="28" y="54" class="subtitle">Inline payloads live inside the WQE (no DMA source buffer): elide 63/64 CQE requests &amp; polls, serialize mixed endpoints via cq_producer (word 5)</text>
+
+  <!-- ==================== BEFORE PANEL ==================== -->
+  <rect x="24" y="70" width="1072" height="176" rx="10" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.5"/>
+  <text x="40" y="94" class="sec-before">BEFORE (-rdma-lazy-inline-cqe) — 32-GPU 3-round butterfly requests &amp; polls 3 CQEs every single iteration</text>
+
+  <!-- Rounds 0, 1, 2 -->
+  <rect x="40" y="108" width="175" height="66" rx="7" fill="#ffffff" stroke="#0284c7" stroke-width="1.4"/>
+  <text x="127" y="126" text-anchor="middle" class="label" fill="#0369a1">Round 0 (Partner 4)</text>
+  <rect x="50" y="133" width="155" height="20" rx="4" fill="#0284c7"/>
+  <text x="127" y="147" text-anchor="middle" class="pill">put_inline+sig (CQE=1)</text>
+  <text x="127" y="167" text-anchor="middle" class="small">wait_signal + add</text>
+
+  <line x1="215" y1="141" x2="233" y2="141" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr-red)"/>
+
+  <rect x="237" y="108" width="175" height="66" rx="7" fill="#ffffff" stroke="#0284c7" stroke-width="1.4"/>
+  <text x="324" y="126" text-anchor="middle" class="label" fill="#0369a1">Round 1 (Partner 8)</text>
+  <rect x="247" y="133" width="155" height="20" rx="4" fill="#0284c7"/>
+  <text x="324" y="147" text-anchor="middle" class="pill">put_inline+sig (CQE=1)</text>
+  <text x="324" y="167" text-anchor="middle" class="small">wait_signal + add</text>
+
+  <line x1="412" y1="141" x2="430" y2="141" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr-red)"/>
+
+  <rect x="434" y="108" width="182" height="66" rx="7" fill="#ffffff" stroke="#0284c7" stroke-width="1.4"/>
+  <text x="525" y="126" text-anchor="middle" class="label" fill="#0369a1">Round 2 (Partner 16)</text>
+  <rect x="444" y="133" width="162" height="20" rx="4" fill="#0284c7"/>
+  <text x="525" y="147" text-anchor="middle" class="pill">put_inline+sig (CQE=1)</text>
+  <text x="525" y="167" text-anchor="middle" class="small">wait_signal + store sum</text>
+
+  <line x1="616" y1="141" x2="634" y2="141" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)"/>
+
+  <!-- Trailing CQE polls stall -->
+  <rect x="638" y="104" width="332" height="74" rx="8" fill="#fee2e2" stroke="#dc2626" stroke-width="1.8"/>
+  <text x="804" y="123" text-anchor="middle" class="label" fill="#991b1b">Trailing CQE Poll Stall (3× rounds!)</text>
+  <rect x="650" y="130" width="98" height="22" rx="4" fill="#dc2626"/>
+  <text x="699" y="145" text-anchor="middle" class="pill">poll CQE #0</text>
+  <rect x="755" y="130" width="98" height="22" rx="4" fill="#dc2626"/>
+  <text x="804" y="145" text-anchor="middle" class="pill">poll CQE #1</text>
+  <rect x="860" y="130" width="98" height="22" rx="4" fill="#b91c1c"/>
+  <text x="909" y="145" text-anchor="middle" class="pill">poll CQE #2</text>
+  <text x="804" y="169" text-anchor="middle" class="small" fill="#7f1d1d">Blocks for Round-2 IB ACK + 3× %clock64 + 3× st.relaxed.sys CQ DB</text>
+
+  <line x1="970" y1="141" x2="988" y2="141" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr-red)"/>
+  <rect x="992" y="116" width="88" height="50" rx="6" fill="#6b7280"/>
+  <text x="1036" y="138" text-anchor="middle" class="pill">broadcast</text>
+  <text x="1036" y="153" text-anchor="middle" class="pill">(delayed)</text>
+
+  <!-- Summary bar BEFORE -->
+  <rect x="40" y="190" width="1040" height="42" rx="6" fill="#fee2e2" stroke="#fca5a5"/>
+  <text x="56" y="216" class="code" fill="#7f1d1d">32 H100s CG allreduce2_leaders_kernel: mean = 35.71 µs  (iter 100 = 32.2 µs)   |   BiCGStab reduce_leaders_kernel: mean = 38.57 µs</text>
+  <rect x="910" y="199" width="156" height="24" rx="12" fill="#dc2626"/>
+  <text x="988" y="215" text-anchor="middle" class="badge">3 CQEs / kernel</text>
+
+  <!-- ==================== AFTER PANEL ==================== -->
+  <rect x="24" y="262" width="1072" height="178" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+  <text x="40" y="286" class="sec-after">AFTER (+rdma-lazy-inline-cqe, stride=128 slots) — 63/64 iterations skip CQE request &amp; poll; 1/64 retires all 64 batches cumulatively</text>
+
+  <!-- Rounds 0, 1, 2 silent -->
+  <rect x="40" y="300" width="175" height="66" rx="7" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+  <text x="127" y="318" text-anchor="middle" class="label" fill="#065f46">Round 0 (Partner 4)</text>
+  <rect x="50" y="325" width="155" height="20" rx="4" fill="#059669"/>
+  <text x="127" y="339" text-anchor="middle" class="pill">put_inline+sig (CQE=0)</text>
+  <text x="127" y="359" text-anchor="middle" class="small">wait_signal + add</text>
+
+  <line x1="215" y1="333" x2="233" y2="333" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-green)"/>
+
+  <rect x="237" y="300" width="175" height="66" rx="7" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+  <text x="324" y="318" text-anchor="middle" class="label" fill="#065f46">Round 1 (Partner 8)</text>
+  <rect x="247" y="325" width="155" height="20" rx="4" fill="#059669"/>
+  <text x="324" y="339" text-anchor="middle" class="pill">put_inline+sig (CQE=0)</text>
+  <text x="324" y="359" text-anchor="middle" class="small">wait_signal + add</text>
+
+  <line x1="412" y1="333" x2="430" y2="333" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-green)"/>
+
+  <rect x="434" y="300" width="182" height="66" rx="7" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+  <text x="525" y="318" text-anchor="middle" class="label" fill="#065f46">Round 2 (Partner 16)</text>
+  <rect x="444" y="325" width="162" height="20" rx="4" fill="#059669"/>
+  <text x="525" y="339" text-anchor="middle" class="pill">put_inline+sig (CQE=0)</text>
+  <text x="525" y="359" text-anchor="middle" class="small">wait_signal + store sum</text>
+
+  <line x1="616" y1="333" x2="636" y2="333" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-green)"/>
+
+  <!-- Immediate return + broadcast -->
+  <rect x="640" y="300" width="174" height="66" rx="8" fill="#065f46"/>
+  <text x="727" y="322" text-anchor="middle" class="badge">RETURN IMMEDIATELY</text>
+  <text x="727" y="340" text-anchor="middle" class="pill">if (due) skipped (63/64)</text>
+  <text x="727" y="356" text-anchor="middle" class="small" fill="#a7f3d0">0 CQEs · 0 clock64 · 0 CQ DB</text>
+
+  <line x1="814" y1="333" x2="834" y2="333" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-green)"/>
+
+  <rect x="838" y="300" width="242" height="66" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="1.5"/>
+  <text x="959" y="320" text-anchor="middle" class="label" fill="#065f46">broadcast starts -11.5 µs earlier!</text>
+  <text x="959" y="338" text-anchor="middle" class="code" fill="#064e3b">due = (base &amp; ~127) != (end &amp; ~127)</text>
+  <text x="959" y="356" text-anchor="middle" class="small" fill="#065f46">On 64th send: 1 cumulative CQE frees 128 slots</text>
+
+  <!-- Summary bar AFTER -->
+  <rect x="40" y="382" width="1040" height="44" rx="6" fill="#d1fae5" stroke="#6ee7b7"/>
+  <text x="56" y="409" class="code" fill="#064e3b">32 H100s CG allreduce2_leaders_kernel: mean = 30.90 µs (-13.5%), iter 100 = 20.7 µs (-35.7%)  |  CG Bump wall: -5.34% (-4.81 µs/it)</text>
+  <rect x="910" y="392" width="156" height="24" rx="12" fill="#059669"/>
+  <text x="988" y="408" text-anchor="middle" class="badge">0.047 CQEs / kernel</text>
+
+  <!-- ==================== SHARED ENDPOINT TICKET PROTOCOL ==================== -->
+  <rect x="24" y="456" width="1072" height="142" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="40" y="480" class="sec-proto">Deadlock-Free Shared-Endpoint Serialization: cq_producer Ticket (word 5, offset +40B in completion_consumer)</text>
+
+  <rect x="40" y="492" width="320" height="90" rx="7" fill="#ffffff" stroke="#60a5fa" stroke-width="1.4"/>
+  <text x="54" y="510" class="label" fill="#1e40af">1. Inside ready_head critical section</text>
+  <text x="54" y="528" class="code">if (tid == 0 &amp;&amp; signalCompletion):</text>
+  <text x="54" y="544" class="code">  myCqe = ld.acquire.gpu(cq_producer)</text>
+  <text x="54" y="560" class="code">  st.relaxed.gpu(cq_producer, myCqe + 1)</text>
+  <text x="54" y="575" class="small" fill="#2563eb">Unsignaled inline batch (63/64): skips completely!</text>
+
+  <line x1="360" y1="537" x2="386" y2="537" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+  <rect x="390" y="492" width="335" height="90" rx="7" fill="#ffffff" stroke="#60a5fa" stroke-width="1.4"/>
+  <text x="404" y="510" class="label" fill="#1e40af">2. Mixed Concurrent Streams (No Deadlock)</text>
+  <text x="404" y="528" class="code">Stream 7  halo_send  [10,12) CQE=1 → myCqe=4</text>
+  <text x="404" y="544" class="code">Stream 173 leaders   [12,14) CQE=0 → (skipped)</text>
+  <text x="404" y="560" class="code">Stream 7  halo_send  [14,16) CQE=1 → myCqe=5</text>
+  <text x="404" y="575" class="small" fill="#2563eb">No gap in CQ tickets; CQE #5 retires [12,16)!</text>
+
+  <line x1="725" y1="537" x2="751" y2="537" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+  <rect x="755" y="492" width="325" height="90" rx="7" fill="#ffffff" stroke="#60a5fa" stroke-width="1.4"/>
+  <text x="769" y="510" class="label" fill="#1e40af">3. Single-Thread Poll &amp; Handoff</text>
+  <text x="769" y="528" class="code">waitUntilEqual(cq_consumer, myCqe)</text>
+  <text x="769" y="544" class="code">poll CQ[myCqe] → st.relaxed.gpu(completed)</text>
+  <text x="769" y="560" class="code">st.release.gpu(cq_consumer, myCqe + 1)</text>
+  <text x="769" y="575" class="small" fill="#2563eb">Trailing bar.sync 0 elided when before tt.return</text>
+</svg>
