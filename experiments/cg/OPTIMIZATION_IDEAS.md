@@ -527,3 +527,27 @@ findings** directly corroborated by the 16-GPU Nsight Systems timelines:
     `-2.99%` (`-2.21 µs/it`), CG `Bump_2911` `-2.53%` (`-2.32 µs/it`),
     BiCGStab `-rr` `Serena` `-2.72%` (`-4.15 µs/it`), BiCGStab `-rr`
     `Bump_2911` `-2.33%` (`-4.46 µs/it`).
+
+---
+
+# Future Work: Translating Optimizations to Tier 1 (CUDA Device Library)
+
+Because Aboleth Tier 1 (`python/aboleth/tier1.py`, `python/aboleth/artifact.py`)
+compiles its `extern "C"` CUDA device functions through the same MLIR lowering
+passes (`LowerP2P.cpp` / `LowerRDMA.cpp`), pure single-op transport-lowering
+optimizations can be ported directly to Tier 1 CUDA:
+
+- **Wire Optimization #01 (`release-store-signal`, `wide-inline-stores`) into Tier-1 P2P:**
+  `python/aboleth/artifact.py:764` currently passes only `["", "detached"]` to
+  `AbolethLowerP2PPass`. Enabling `release-store-signal` and `wide-inline-stores`
+  there gives CUDA Tier-1 `aboleth::signal` and `aboleth::put_inline_{16,24}`
+  `st.release.sys` + 64-bit stores instead of `atom.exch` + 32-bit splits
+  (update `test/python/test_tier1.py` shape expectations and benchmark CUDA Tier-1).
+- **Explore Tier-1 multi-peer fan-out / split-fence API (Optimization #03):**
+  Expose `fence_sys()` + `signal_relaxed()` or `signal_many()` in Tier 1 so
+  hand-written CUDA kernels can share one `fence.acq_rel.sys` across fan-out peers.
+- **Evaluate Tier-1 CUDA benchmarks:** Measure whether pure transport-lowering
+  gains (#01 and upcoming RDMA #6) translate similarly to the CUDA Tier-1 solver
+  path, while using #02 (staging elision), #03 (automatic cross-peer fence fusion),
+  and #04 (automatic lazy CQE on `aboleth.wait`) to quantify what whole-kernel
+  Tier-2 compilation unlocks beyond black-box device libraries.
