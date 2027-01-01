@@ -3156,7 +3156,11 @@ Triton/Aboleth runs): 1 and 4 GPUs from section 17's single-node jobs
 (`50587698`, `50585716` for CG; `50643401`, `50642280` for BiCGStab),
 and 16 and 32 GPUs from the combined same-node jobs of 2026-12-30
 (`50846347` on 4 nodes, `50844175` on 8 nodes; all Triton and Aboleth
-runs give identical bits).
+runs give identical bits). *Note:* `50844175` landed 7 of 8 nodes on one
+rack (`as07r1b[26-32],as07r2b24`), giving 1-hop leaf-switch RDMA latency;
+for the post-optimization apples-to-apples comparison (after P2P compiler
+optimizations #01–#03) on one shared allocation per GPU count, see
+section 23.
 
 ### Pipelined CG (10,000 iterations, CUDA graphs for Triton)
 
@@ -3289,6 +3293,65 @@ Node-level CUDA-graph traces (`--cuda-graph-trace=node`, 500 iterations,
   RDMA in one kernel) would trim both the intra-reduction stage gaps and
   the extra graph-launch node overhead.
 
+## 23. Same-node comparison after P2P compiler optimizations #01–#03 (2026-12-31)
+
+To compare aCG, Triton + NCCL GIN, and the full P2P compiler optimization
+progression without InfiniBand rack/switch placement variance, every solver
+variant was run back-to-back in a **single Slurm allocation** at 16 GPUs
+(job `50908202`, 4 nodes: `as01r4b[10,12],as05r4b23,as06r2b26`) and 32 GPUs
+(job `50908835`, 8 nodes: `as01r2b28,as01r4b31,as01r5b[05,08-10],as05r1b[04-05]`),
+sharing the same SpMV tuning files across all Triton/Aboleth runs. Every
+Triton and Aboleth run matched NCCL GIN bit-for-bit (`bits=SAME`).
+
+The four Aboleth `split` columns step through the three P2P compiler passes
+documented in `experiments/cg/optimizations/` (`01_p2p_release_store_and_wide_inline.md`,
+`02_p2p_staging_elision.md`, `03_p2p_shared_fence.md`):
+- **orig:** all three P2P passes disabled (`-p2p-release-store,-p2p-wide-inline,-p2p-elide-staging,-p2p-shared-fence`)
+- **+Opt #01:** `p2p-release-store` + `p2p-wide-inline`
+- **+Opt #01+#02:** adding `p2p-elide-staging`
+- **latest (#01–#03):** default compiler pipeline (all three P2P passes enabled)
+
+### Pipelined CG (10,000 iterations, CUDA graphs for Triton, µs/iter)
+
+| Matrix | GPUs | aCG 2s | aCG 3s | NCCL GIN | Aboleth orig | +Opt #01 | +Opt #01+#02 | **Aboleth latest (#01–#03)** | Aboleth `onekernel` | latest vs orig | latest / aCG | latest / NCCL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Serena | 16 | 121.09 | 141.18 | 88.14 | 78.70 | 78.51 | 78.55 | **76.70** | 85.42 | **-2.54%** | **0.63×** | **0.87×** |
+| Bump_2911 | 16 | 155.01 | 186.14 | 115.25 | 112.50 | 112.27 | 112.06 | 112.28 | **111.25** | -0.19% | **0.72×** | **0.97×** |
+| Queen_4147 | 16 | 248.46 | 291.43 | 226.68 | 223.20 | 223.09 | 222.74 | **222.81** | 223.04 | -0.18% | **0.90×** | **0.98×** |
+| Serena | 32 | 108.94 | 138.82 | 87.68 | 73.05 | 71.71 | 71.96 | **69.70** | 78.61 | **-4.58%** | **0.64×** | **0.79×** |
+| Bump_2911 | 32 | 130.09 | 159.06 | 109.87 | 93.02 | 91.84 | 91.89 | **90.16** | 99.77 | **-3.07%** | **0.69×** | **0.82×** |
+| Queen_4147 | 32 | 176.05 | 193.99 | 130.08 | 125.82 | 125.90 | 126.11 | 125.61 | **124.85** | -0.17% | **0.71×** | **0.97×** |
+
+### Pipelined BiCGStab `-rr` (1,000 iterations, CUDA graphs for Triton, µs/iter)
+
+| Matrix | GPUs | aCG eager 2s / 3s | aCG graph 2s / 3s | NCCL GIN | Aboleth orig | +Opt #01 | +Opt #01+#02 | **Aboleth latest (#01–#03)** | Aboleth `onekernel` | latest vs orig | latest / best aCG | latest / NCCL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Serena | 16 | 253.3 / 195.1 | 291.5 / 189.0 | 176.54 | 173.29 | 172.27 | 168.97 | **165.38** | 177.71 | **-4.57%** | **0.88×** | **0.94×** |
+| Bump_2911 | 16 | 345.2 / 277.5 | 378.5 / 257.2 | 235.74 | 236.21 | 234.35 | 233.83 | **231.85** | 234.35 | **-1.85%** | **0.90×** | **0.98×** |
+| Queen_4147 | 16 | 591.1 / 510.8 | 620.1 / 473.9 | 460.84 | 459.39 | 459.58 | 457.26 | 457.36 | **455.17** | -0.44% | **0.97×** | **0.99×** |
+| Serena | 32 | 225.0 / 200.1 | 253.9 / 190.4 | 169.42 | 151.97 | 149.58 | 148.60 | **145.03** | 157.57 | **-4.56%** | **0.76×** | **0.86×** |
+| Bump_2911 | 32 | 272.5 / 220.3 | 314.5 / 213.1 | 220.88 | 194.85 | 192.80 | 191.34 | **187.08** | 207.44 | **-3.98%** | **0.88×** | **0.85×** |
+| Queen_4147 | 32 | 394.6 / 302.6 | 434.3 / 285.9 | 275.98 | 267.79 | 267.64 | 265.60 | 265.26 | **263.93** | -0.94% | **0.93×** | **0.96×** |
+
+Key takeaways:
+- **Consistent cumulative gain on the exact same nodes:** Enabling P2P
+  optimizations #01–#03 improves `split` by **-2.5% to -4.6%** on Serena
+  (both 16 and 32 GPUs, CG and BiCGStab) and **-3.1% to -4.0%** on 32-GPU
+  Bump, turning 16-GPU BiCGStab from a tie with NCCL GIN (`orig`: 236.21 vs
+  235.74 µs on Bump, 173.29 vs 176.54 µs on Serena) into a clear win across
+  all 12 points.
+- **Widened lead over baselines at 32 H100s:** Latest Aboleth `split` beats
+  NCCL GIN by **20.5%** on Serena CG (`0.79×`), **17.9%** on Bump CG
+  (`0.82×`), **14.4%** on Serena BiCGStab (`0.86×`), and **15.3%** on Bump
+  BiCGStab (`0.85×`), and beats the fastest aCG variant by **29–36%** on CG
+  and **7–24%** on BiCGStab.
+- **Intra-node P2P is now effectively solved; RDMA is the remaining
+  communication target:** With broadcast down to 3.7–4.4 µs and P2P halo at
+  parity with NCCL GIN (see `experiments/cg/optimizations/02_*.md` and
+  `03_*.md`), the multi-node communication latency is now dominated by the
+  inter-node RDMA kernels (`allreduce2_leaders_kernel`, `reduce_leaders_kernel`,
+  and RDMA `halo_send_kernel`).
+
 ## Where the data is, and how to reproduce
 
 All outputs live under `~/matrices/` (not in the repo).
@@ -3309,6 +3372,7 @@ byte-for-byte the file in SuiteSparse's `Bump_2911.tar.gz` (checked with
 | NCCL GIN variant (sections 9 and 10) | 4 A100s: `~/matrices/<m>/triton-mgpu/np{2,4}-fixed-gin/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/triton-{gin,gin-v2,graph-v2}/`, 32-GPU profiles in `Bump_2911/np32/profile-gin/` and `profile-gin-v2/`, cross-node checks in `gin-check-*/`, job logs in `logs/` (`49833836`, `49833847`, `49833955`, `49834333`, `49834461`) |
 | Pipelined CG (section 11) | 4 A100s: aCG `~/matrices/<m>/acg-pipelined/`, Triton `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined[-cfg-*]/` and `.log`; MareNostrum 5: `/gpfs/scratch/etur02/koc037305/cg-scaling/results/<m>/np{1,4,16,32}/acg-pipelined{.log,-x.mtx}`, `triton-pipelined/`, `triton-pipelined-v2/`, and (section 12) `acg-pipelined-g{.log,-x.mtx}` and `triton-pipelined-graph/`, cross-node checks in `pipelined-check-{49880151,49880230}/` and `49886383`, job logs in `logs/` (`49880151`, `49880230`, `49880376`, `49880529`, `49880613`, `49880685`, `49886383`, `49886531`, `49886576`; section 12: `49890453`, `49890568`, `49890606`, `49890733`, `49890830`, `49890905`); section 12 locally: `~/matrices/<m>/triton-mgpu/np{1,2,4}-fixed-pipelined-graph/`; 2-/3-stream comparison (2026-12-09): `results/<m>/np{1,4,16,32}/{acg-2s,acgpcg-2s,acgpcg-3s}.log`, `acg-2s-x.mtx`, `triton-pipelined-graph-c/`, jobs `49914248`, `49914726`, `49915362`, `49916494`; profiles in `results/<m>/np{4,16,32}/profile-pipelined/` and copied to `~/matrices/<m>/profile-pipelined/np{4,16,32}/` (np32 without the SQLite exports) |
 | aCG's CUDA-graph BiCGStab (section 15) | MareNostrum 5 home `/home/koc/koc037305`: binary and source in `acg-graph-new/`, outputs in `cg-results/<m>/np{1,4,16,32}/bicgstab/` (`acgbicg-rr[-graph]-{2s,3s}.log`; `check-*.log` at 16 GPUs for Serena), job logs in `cg-logs/` (`50224208`, `50224453`, `50224656`, `50224876`, `50225118`; profiles `50408775`, `50409680`, `50410076`, with `summary.txt` in `cg-results/<m>/np{4,16,32}/bicgstab/profile/`, traces deleted on MN5, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{4,16,32}/profile/`). The Triton numbers and the profiles are the 2026-12-10 jobs' in scratch `results/<m>/np{1,4,16,32}/bicgstab/` (`49953210`, `49953540`, `49953925`, `49954261`; profiles `49954660`, `49955398`, `49960205`; traces deleted on MN5, `summary.txt` kept; logs, summaries and rank-0 traces copied to `~/matrices/<m>/bicgstab/np{1,4,16,32}/`); the new aCG logs also copied to `~/matrices/<m>/bicgstab/acg-graph-new/np{1,4,16,32}/` |
+| Same-node post-P2P-opt comparison (section 23) | MareNostrum 5 project folder: `cg-results/same-node-compare/np{16-job50908202,32-job50908835}/` (jobs `50908202` on 4 nodes, `50908835` on 8 nodes; logs `cg-logs/same-node-np16-50908202.out`, `cg-logs/same-node-np32-50908835.out`; build in `aboleth-p2p-opt/`) |
 | Same-node aCG vs Aboleth, `vector-wqe-stores` & 16/32-GPU profiles + H100 IR dumps (sections 21–22) | MareNostrum 5 project folder: `cg-results/quick-exp/np{16,32}/` (`cg/`, `bicgstab/`, 16- and 32-GPU `profile/summary.txt` + rank-0 `.nsys-rep`, `np16/h100-dumps/`, and `np32/heart12/`; jobs `50846347` and `50883379` on 16 GPUs, `50844175` on 32 GPUs, logs `cg-logs/quick-np{16,32}-{50846347,50844175}.out` and `cg-logs/prof-np16-50883379.out`) |
 | Aboleth reduction fixes & one-kernel (section 20) | MareNostrum 5 project folder: `cg-results/audit-before-after/np{16,32}/` (code copy `cg-fixed/` vs `cg-reuse/`; jobs `50803380` on 16 GPUs, `50803867` on 32 GPUs, logs `cg-logs/audit-np{16,32}-{50803380,50803867}.out`) |
 | Aboleth declared reuse (section 19) | MareNostrum 5 project folder: `cg-results/<m>/np{16,32}/bicgstab-reuse/` and `aboleth-reuse/` (code copy `cg-reuse/`; jobs `50753140`, `50753599`, `50753866`, `50754241`, logs in `cg-logs/`); logs copied to `~/matrices/<m>/aboleth/{bicgstab,aboleth}-reuse/np{16,32}/` and `~/matrices/aboleth-logs/` |
